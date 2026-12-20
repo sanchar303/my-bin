@@ -7,29 +7,38 @@ const encoder = new TextEncoder();
 const initializedDatabases = new WeakMap();
 
 // Create the small account/rate-limit schema automatically on first use.
-// This removes the need for users to open the D1 SQL console or run migrations.
+// Use individual prepared statements rather than multi-statement exec() so
+// initialization works consistently in Pages Functions D1 bindings.
 async function ensureDatabaseSchema(env) {
-  if (!env.DB || typeof env.DB.exec !== 'function') {
+  if (!env.DB || typeof env.DB.prepare !== 'function') {
     throw new HttpError(503, 'The My Bin D1 database is not connected correctly. Check the DB binding in Cloudflare Pages.', 'database_unavailable');
   }
 
   let setup = initializedDatabases.get(env.DB);
   if (!setup) {
-    setup = env.DB.exec(`
-      CREATE TABLE IF NOT EXISTS accounts (
-        account_id TEXT PRIMARY KEY,
-        password_salt TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        index_id TEXT NOT NULL UNIQUE,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_accounts_created_at ON accounts(created_at);
-      CREATE TABLE IF NOT EXISTS auth_rate_limits (
-        bucket_key TEXT PRIMARY KEY,
-        window_started INTEGER NOT NULL,
-        request_count INTEGER NOT NULL
-      );
-    `);
+    setup = (async () => {
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS accounts (
+          account_id TEXT PRIMARY KEY,
+          password_salt TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          index_id TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL
+        )
+      `).run();
+
+      await env.DB.prepare(`
+        CREATE INDEX IF NOT EXISTS idx_accounts_created_at ON accounts(created_at)
+      `).run();
+
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS auth_rate_limits (
+          bucket_key TEXT PRIMARY KEY,
+          window_started INTEGER NOT NULL,
+          request_count INTEGER NOT NULL
+        )
+      `).run();
+    })();
     initializedDatabases.set(env.DB, setup);
   }
 
@@ -37,7 +46,9 @@ async function ensureDatabaseSchema(env) {
     await setup;
   } catch (error) {
     initializedDatabases.delete(env.DB);
-    throw new HttpError(503, 'My Bin could not prepare its account database. Check that the DB binding points to the correct D1 database, then try again.', 'database_setup_failed');
+    // The detailed exception is available in Cloudflare Pages Function logs.
+    console.error('[My Bin] D1 automatic schema initialization failed:', error);
+    throw new HttpError(503, 'My Bin could not prepare its account database. The DB binding is present, but Cloudflare rejected a database setup query. Check the latest Pages Function logs.', 'database_setup_failed');
   }
 }
 

@@ -12,7 +12,7 @@ Replace the contents of your `my-bin` GitHub repository with all files in this f
 2. Open **Workers & Pages** → **D1 SQL Database** (or **D1** from the left menu).
 3. Choose **Create database**.
 4. Name it exactly `my-bin-accounts` and create it.
-5. Do not open the SQL Console and do not paste or run any SQL. My Bin now creates its required account tables automatically on its first backend request.
+5. Do not open the SQL Console and do not paste or run any SQL. My Bin now creates its required account tables automatically on its first backend request using individual D1 prepared statements. No SQL console or manual migration is required.
 
 ## 3. Connect the database to your Pages project
 
