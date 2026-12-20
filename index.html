@@ -1,105 +1,127 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>My Bin</title>
-    <link rel="icon" type="image/png" href="favicon.png">
-    <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0b1020">
+  <meta name="description" content="Private personal file storage powered by JSONBin and Cloudflare.">
+  <title>My Bin — Personal Storage</title>
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <div id="toast-container"></div>
+  <div id="toast-container" aria-live="polite"></div>
 
-    <!-- PIN Authentication Modal -->
-    <div id="pin-modal" class="modal-overlay hidden">
-        <div class="glass-container modal-content">
-            <h2 class="shiny-text" style="font-size: 1.8rem; margin-bottom: 10px;">Security Check</h2>
-            <p style="margin-bottom: 20px; color: #444; font-weight: 500;">Enter the 4-digit PIN for this Bin</p>
-            <input type="text" id="auth-pin-input" class="glass-input text-center" maxlength="4" placeholder="----" autocomplete="off">
-            <div class="actions-panel" style="margin-top: 20px;">
-                <div class="glass-btn btn-secondary" id="btn-cancel-pin">Cancel</div>
-                <div class="glass-btn btn-primary" id="btn-confirm-pin">Confirm</div>
-            </div>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="My Bin home">
+        <span class="brand-mark">B</span>
+        <span><strong>my bin</strong><small>PERSONAL STORAGE</small></span>
+      </a>
+      <div class="topbar-right">
+        <span id="connection-indicator" class="connection"><i></i><span>Checking connection</span></span>
+        <button id="btn-logout" class="button button-quiet hidden" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <section id="login-view" class="auth-layout hidden">
+      <div class="auth-copy">
+        <span class="eyebrow">YOUR PRIVATE SPACE</span>
+        <h1>Everything you keep.<br><span>In one place.</span></h1>
+        <p>Store files as chunked Data URLs in private JSONBin records. Your API credentials stay on the Cloudflare side.</p>
+        <div class="feature-pills"><span>Private by default</span><span>Chunked uploads</span><span>Share links, no passwords</span></div>
+      </div>
+      <form id="login-form" class="panel auth-card">
+        <div class="panel-kicker">ADMIN ACCESS</div>
+        <h2>Welcome back</h2>
+        <p class="muted">Sign in to open your storage.</p>
+        <label for="login-password">Administrator password</label>
+        <input id="login-password" class="field" type="password" autocomplete="current-password" placeholder="Enter your password" required>
+        <button class="button button-primary button-wide" type="submit">Unlock My Bin <span>→</span></button>
+        <p class="form-note">Your session is held in a secure, HttpOnly cookie.</p>
+      </form>
+    </section>
+
+    <section id="setup-view" class="panel setup-panel hidden">
+      <div class="setup-icon">⌁</div>
+      <span class="eyebrow">ONE-TIME INITIALIZATION</span>
+      <h1>Prepare your storage</h1>
+      <p class="muted">My Bin needs one private JSONBin record to act as its file catalogue. This replaces the old Firebase registry.</p>
+      <div class="setup-steps">
+        <div><b>1</b><span>Create the private catalogue record in your JSONBin account.</span></div>
+        <div><b>2</b><span>Copy its ID into the Cloudflare variable <code>MY_BIN_INDEX_ID</code>.</span></div>
+        <div><b>3</b><span>Redeploy, then sign in again. Your storage is ready.</span></div>
+      </div>
+      <button id="btn-create-index" class="button button-primary" type="button">Create private catalogue</button>
+      <div id="index-created" class="index-created hidden">
+        <label for="index-id-output">Your new catalogue ID</label>
+        <div class="copy-line"><input id="index-id-output" class="field" readonly><button id="btn-copy-index" class="button button-secondary" type="button">Copy ID</button></div>
+        <p>Now add this ID as <code>MY_BIN_INDEX_ID</code> under Cloudflare → Workers & Pages → my-bin → Settings → Variables and Secrets. Save and redeploy.</p>
+      </div>
+    </section>
+
+    <section id="app-view" class="hidden">
+      <section class="welcome-row">
+        <div><span class="eyebrow">YOUR CLOUD LIBRARY</span><h1>My files<span class="title-period">.</span></h1><p class="muted">Private storage. Share only when you choose.</p></div>
+        <div class="storage-chip"><span class="storage-chip-icon">▤</span><span><b id="storage-used-label">0 B used</b><small id="storage-limit-label">of 100 MiB</small></span></div>
+      </section>
+
+      <section class="stats-grid">
+        <article class="stat-card"><span class="stat-label">STORED FILES</span><strong id="stat-files">0</strong><small>In your catalogue</small></article>
+        <article class="stat-card"><span class="stat-label">SPACE USED</span><strong id="stat-used">0 B</strong><small id="stat-capacity">100 MiB storage cap</small></article>
+        <article class="stat-card"><span class="stat-label">PER-FILE LIMIT</span><strong id="stat-file-limit">10 MiB</strong><small>Configurable in Cloudflare</small></article>
+      </section>
+
+      <section class="panel upload-panel" id="dropzone">
+        <div class="upload-copy"><div class="upload-symbol">↑</div><div><h2>Drop files here</h2><p class="muted">or choose files from your device</p></div></div>
+        <input id="file-input" type="file" multiple hidden>
+        <button id="btn-select-files" class="button button-primary" type="button">Choose files</button>
+        <div class="upload-footnote">Each file is divided into 54 KiB binary chunks before being stored as JSON.</div>
+        <div id="upload-progress-wrap" class="upload-progress-wrap hidden">
+          <div class="progress-heading"><span id="upload-progress-name">Preparing upload</span><b id="upload-progress-percent">0%</b></div>
+          <div class="progress-track"><span id="upload-progress-bar"></span></div>
+          <p id="upload-progress-detail" class="muted"></p>
         </div>
+      </section>
+
+      <nav class="section-nav" aria-label="Storage sections">
+        <button class="nav-tab active" data-tab="files" type="button">Files <span id="files-tab-count">0</span></button>
+        <button class="nav-tab" data-tab="shares" type="button">Shared links <span id="shares-tab-count">0</span></button>
+      </nav>
+
+      <section id="files-section" class="content-section">
+        <div class="toolbar">
+          <div><h2>Library</h2><p class="muted">Browse and manage your stored files.</p></div>
+          <div class="toolbar-actions"><input id="file-search" class="field search-field" type="search" placeholder="Search files…"><button id="btn-import-bin" class="button button-secondary" type="button">Import old Bin</button></div>
+        </div>
+        <div id="files-grid" class="files-grid"><div class="empty-state"><span>▤</span><b>Your library is empty</b><p>Upload your first file to get started.</p></div></div>
+      </section>
+
+      <section id="shares-section" class="content-section hidden">
+        <div class="toolbar"><div><h2>Shared links</h2><p class="muted">Anyone with a link can access its file. No password is required.</p></div></div>
+        <div id="shares-list" class="shares-list"><div class="empty-state"><span>↗</span><b>No active share links</b><p>Create a link from any file in your library.</p></div></div>
+      </section>
+
+      <footer class="app-footer"><span>MY BIN / PRIVATE STORAGE</span><span>Cloudflare Pages + JSONBin API</span></footer>
+    </section>
+  </main>
+
+  <div id="file-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="file-modal-title">
+    <div class="modal-card"><button class="modal-close" data-close-modal="file-modal" type="button" aria-label="Close">×</button><span class="eyebrow">FILE ACTION</span><h2 id="file-modal-title">File</h2><p id="file-modal-description" class="muted"></p><div id="file-modal-preview" class="file-preview"></div><div id="file-modal-actions" class="modal-actions"></div></div>
+  </div>
+
+  <div id="share-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+    <div class="modal-card"><button class="modal-close" data-close-modal="share-modal" type="button" aria-label="Close">×</button><span class="eyebrow">LINK SHARING</span><h2 id="share-modal-title">Create a share link</h2><p class="muted">No password will be added. Anyone who has the private link can open the file.</p>
+      <label for="share-expiry">Link expires</label><select id="share-expiry" class="field"><option value="7d" selected>After 7 days</option><option value="1d">After 24 hours</option><option value="30d">After 30 days</option><option value="never">Never</option></select>
+      <button id="btn-generate-share" class="button button-primary button-wide" type="button">Generate secure link</button>
+      <div id="share-result" class="share-result hidden"><label for="share-url-output">Your share link</label><div class="copy-line"><input id="share-url-output" class="field" readonly><button id="btn-copy-share" class="button button-secondary" type="button">Copy</button></div><p class="form-note">This is a bearer link: keep it private. The token is shown only once, and you can revoke the link at any time.</p></div>
     </div>
+  </div>
 
-    <div class="glass-container main-wrapper">
-        <header class="header">
-            <h1 class="shiny-text">My Bin</h1>
-            <p>Public JSONBin Explorer & Real-Time Sync</p>
-        </header>
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-card compact"><button class="modal-close" data-close-modal="confirm-modal" type="button" aria-label="Close">×</button><span class="eyebrow">PLEASE CONFIRM</span><h2 id="confirm-title">Delete this file?</h2><p id="confirm-description" class="muted">This action cannot be undone.</p><div class="modal-actions"><button id="btn-confirm-cancel" class="button button-secondary" type="button">Cancel</button><button id="btn-confirm-action" class="button button-danger" type="button">Delete permanently</button></div></div>
+  </div>
 
-        <!-- Tab Controls -->
-        <div class="tabs">
-            <div class="glass-btn tab-btn active" id="tab-create">Create New Bin</div>
-            <div class="glass-btn tab-btn" id="tab-browse">Browse Bins</div>
-        </div>
-
-        <!-- CREATE BIN SECTION -->
-        <div id="section-create" class="section active">
-            <div class="glass-panel">
-                <div class="input-group">
-                    <label for="create-bin-name">Bin Name</label>
-                    <input type="text" id="create-bin-name" class="glass-input" placeholder="e.g. My App Config">
-                </div>
-                <div class="input-group">
-                    <label for="create-bin-pin">4-Digit Security PIN (Required to edit/delete later)</label>
-                    <input type="text" id="create-bin-pin" class="glass-input" maxlength="4" placeholder="e.g. 1234">
-                </div>
-                <div class="input-group">
-                    <label for="create-json-editor">JSON Data</label>
-                    <textarea id="create-json-editor" class="glass-textarea" placeholder='{\n  "hello": "world"\n}' spellcheck="false"></textarea>
-                </div>
-                <div class="actions-panel" style="margin-top: 15px;">
-                    <div class="glass-btn btn-primary" id="btn-create">Publish Public Bin</div>
-                </div>
-            </div>
-        </div>
-
-        <!-- BROWSE & MANAGE SECTION -->
-        <div id="section-browse" class="section hidden">
-            
-            <!-- List of Bins -->
-            <div id="bin-list-view" class="glass-panel">
-                <h3 style="margin-bottom: 15px; color:#333;">All Public Bins</h3>
-                <div id="bin-registry-list" class="bin-list">
-                    <!-- Realtime bins injected here -->
-                    <div style="text-align: center; color: #666;">Loading bins...</div>
-                </div>
-            </div>
-
-            <!-- Manage Specific Bin View -->
-            <div id="bin-manage-view" class="glass-panel hidden">
-                <div class="actions-panel" style="justify-content: flex-start; margin-bottom: 15px;">
-                    <div class="glass-btn btn-secondary" id="btn-back-to-list" style="padding: 8px 15px; font-size: 0.8rem;">← Back</div>
-                </div>
-                
-                <div class="manage-header">
-                    <h3 id="manage-bin-title" class="shiny-text" style="font-size: 1.5rem; text-align: left;">Bin Name</h3>
-                    <span id="manage-bin-id" style="color: #666; font-size: 0.85rem; font-family: monospace;">ID</span>
-                </div>
-
-                <div class="input-group" style="margin-top: 15px;">
-                    <label for="manage-bin-name">Update Name (Optional)</label>
-                    <input type="text" id="manage-bin-name" class="glass-input">
-                </div>
-
-                <div class="input-group">
-                    <label for="manage-json-editor">JSON Data</label>
-                    <textarea id="manage-json-editor" class="glass-textarea" spellcheck="false"></textarea>
-                </div>
-
-                <div class="actions-panel" style="margin-top: 15px;">
-                    <div class="glass-btn btn-warning" id="btn-update">Update JSON</div>
-                    <div class="glass-btn btn-info" id="btn-rename">Rename Bin</div>
-                    <div class="glass-btn btn-danger" id="btn-delete">Delete Bin</div>
-                </div>
-            </div>
-
-        </div>
-    </div>
-
-    <!-- Load App Logic -->
-    <script type="module" src="app.js"></script>
+  <script src="app.js" defer></script>
 </body>
 </html>

@@ -1,302 +1,426 @@
-// Firebase Imports (Modular)
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
-import { getDatabase, ref, push, set, get, remove, onValue } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+'use strict';
 
-// === FIREBASE CONFIG ===
-const firebaseConfig = {
-    apiKey: "AIzaSyArVkjjh2anee3G49wfxyed7fMsy_D2o4A",
-    authDomain: "gigglebytes-57111.firebaseapp.com",
-    databaseURL: "https://gigglebytes-57111-default-rtdb.firebaseio.com",
-    projectId: "gigglebytes-57111",
-    storageBucket: "gigglebytes-57111.firebasestorage.app",
-    messagingSenderId: "225904754716",
-    appId: "1:225904754716:web:e5afec9c34bc3bc2889fd9"
-};
+const $ = (id) => document.getElementById(id);
+const state = { files: [], shares: [], limits: null, activeShareFile: null, confirmAction: null, busy: false };
 
-const app = initializeApp(firebaseConfig);
-const db = getDatabase(app);
-
-// === JSONBIN API ===
-const MASTER_KEY = "$2a$10$4DtLi4mpq/m7aaL/aHER5.vE4mYjn8bF1Zguxp.a6RZBvUbQ3Au1K";
-const ACCESS_KEY = "$2a$10$ewDRvi6uLkP30coGZ9FUnuyfYXezRysIfoLeJeVKaLPxqJazE8j5C";
-const API_BASE = "https://api.jsonbin.io/v3/b";
-
-// State
-let currentActiveBinId = null;
-
-// === UI HELPERS ===
-function showToast(message, type = 'info') {
-    const container = document.getElementById('toast-container');
-    const toast = document.createElement('div');
-    toast.className = `toast ${type}`;
-    toast.innerText = message;
-    container.appendChild(toast);
-    setTimeout(() => { if(container.contains(toast)) container.removeChild(toast); }, 2900);
+function toast(message, type = 'info') {
+  const node = document.createElement('div');
+  node.className = `toast ${type}`;
+  node.textContent = message;
+  $('toast-container').appendChild(node);
+  window.setTimeout(() => node.remove(), 3600);
 }
 
-const getHeaders = (extraHeaders = {}) => ({
-    "Content-Type": "application/json",
-    "X-Master-Key": MASTER_KEY,
-    "X-Access-Key": ACCESS_KEY,
-    ...extraHeaders
+async function api(path, options = {}) {
+  const init = { method: options.method || 'GET', credentials: 'same-origin', headers: { ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) } };
+  if (options.body !== undefined) init.body = JSON.stringify(options.body);
+  const response = await fetch(path, init);
+  const contentType = response.headers.get('Content-Type') || '';
+  let result = null;
+  if (contentType.includes('application/json')) {
+    try { result = await response.json(); } catch { result = null; }
+  }
+  if (!response.ok) {
+    const error = new Error(result?.error || `Request failed (${response.status}).`);
+    error.status = response.status;
+    error.code = result?.code;
+    throw error;
+  }
+  return result;
+}
+
+function setConnection(online, label) {
+  const item = $('connection-indicator');
+  item.classList.toggle('online', !!online);
+  item.classList.toggle('offline', !online);
+  item.querySelector('span').textContent = label;
+}
+
+function showView(view) {
+  $('login-view').classList.toggle('hidden', view !== 'login');
+  $('setup-view').classList.toggle('hidden', view !== 'setup');
+  $('app-view').classList.toggle('hidden', view !== 'app');
+  $('btn-logout').classList.toggle('hidden', view === 'login');
+}
+
+function formatBytes(value) {
+  const bytes = Math.max(0, Number(value) || 0);
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KiB', 'MiB', 'GiB'];
+  let amount = bytes / 1024;
+  let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit++; }
+  return `${amount.toFixed(amount >= 100 ? 0 : amount >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+
+function formatDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Unknown date' : date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function fileGlyph(file) {
+  const mime = file.mimeType || '';
+  if (mime.startsWith('image/')) return '▧';
+  if (mime.startsWith('video/')) return '▷';
+  if (mime.startsWith('audio/')) return '♫';
+  if (mime.includes('pdf')) return '▤';
+  if (mime.includes('zip') || mime.includes('compressed')) return '▱';
+  if (mime.includes('json') || mime.startsWith('text/')) return '{ }';
+  return '▧';
+}
+
+function canPreview(file) {
+  return /^(image\/(jpeg|png|gif|webp|avif)|video\/(mp4|webm|ogg)|audio\/(mpeg|mp4|ogg|wav|webm))$/.test(file.mimeType || '');
+}
+
+function updateStats(limits, files = state.files) {
+  state.limits = limits || state.limits;
+  const used = Number(state.limits?.usedBytes) || files.reduce((sum, file) => sum + Number(file.size || 0), 0);
+  const maximum = Number(state.limits?.maxTotalBytes) || 100 * 1024 * 1024;
+  const fileMaximum = Number(state.limits?.maxFileBytes) || 10 * 1024 * 1024;
+  $('storage-used-label').textContent = `${formatBytes(used)} used`;
+  $('storage-limit-label').textContent = `of ${formatBytes(maximum)}`;
+  $('stat-files').textContent = String(files.length);
+  $('stat-used').textContent = formatBytes(used);
+  $('stat-capacity').textContent = `${formatBytes(maximum)} storage cap`;
+  $('stat-file-limit').textContent = formatBytes(fileMaximum);
+}
+
+function makeButton(text, title, onClick, className = 'icon-button') {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = className;
+  button.textContent = text;
+  button.title = title;
+  button.setAttribute('aria-label', title);
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+function renderFiles() {
+  const root = $('files-grid');
+  const query = $('file-search').value.trim().toLowerCase();
+  const filtered = state.files.filter(file => `${file.name} ${file.mimeType}`.toLowerCase().includes(query));
+  root.replaceChildren();
+  $('files-tab-count').textContent = String(state.files.length);
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    const icon = document.createElement('span'); icon.textContent = state.files.length ? '⌕' : '▤';
+    const heading = document.createElement('b'); heading.textContent = state.files.length ? 'No matching files' : 'Your library is empty';
+    const detail = document.createElement('p'); detail.textContent = state.files.length ? 'Try another search term.' : 'Upload your first file to get started.';
+    empty.append(icon, heading, detail); root.append(empty); return;
+  }
+
+  for (const file of filtered) {
+    const card = document.createElement('article'); card.className = 'file-card';
+    const icon = document.createElement('div'); icon.className = 'file-icon'; icon.textContent = fileGlyph(file);
+    const info = document.createElement('div'); info.className = 'file-info';
+    const name = document.createElement('strong'); name.textContent = file.name;
+    const details = document.createElement('small'); details.textContent = `${formatBytes(file.size)} · ${file.mimeType || 'Unknown type'} · ${formatDate(file.createdAt)}`;
+    info.append(name, details);
+    const actions = document.createElement('div'); actions.className = 'file-actions';
+    if (canPreview(file)) actions.append(makeButton('◉', 'Preview file', () => previewFile(file)));
+    actions.append(
+      makeButton('↓', 'Download file', () => downloadFile(file)),
+      makeButton('↗', 'Create share link', () => openShareModal(file)),
+      makeButton('✎', 'Rename file', () => renameFile(file)),
+      makeButton('×', 'Delete file', () => askDeleteFile(file))
+    );
+    card.append(icon, info, actions); root.append(card);
+  }
+}
+
+function renderShares() {
+  const root = $('shares-list'); root.replaceChildren();
+  $('shares-tab-count').textContent = String(state.shares.filter(share => share.active).length);
+  if (!state.shares.length) {
+    const empty = document.createElement('div'); empty.className = 'empty-state';
+    const icon = document.createElement('span'); icon.textContent = '↗';
+    const title = document.createElement('b'); title.textContent = 'No share links yet';
+    const description = document.createElement('p'); description.textContent = 'Create a link from any file in your library.';
+    empty.append(icon, title, description); root.append(empty); return;
+  }
+  for (const share of state.shares) {
+    const row = document.createElement('div'); row.className = 'share-row';
+    const info = document.createElement('div');
+    const name = document.createElement('strong'); name.textContent = share.fileName;
+    const sub = document.createElement('small');
+    sub.textContent = share.active ? (share.expiresAt ? `Expires ${formatDate(share.expiresAt)}` : 'Never expires') : 'Expired or file removed';
+    info.append(name, sub);
+    const revoke = makeButton(share.active ? 'Revoke link' : 'Remove record', 'Revoke share link', () => revokeShare(share), 'button button-secondary');
+    row.append(info, revoke); root.append(row);
+  }
+}
+
+async function refreshData() {
+  const [filesResult, sharesResult] = await Promise.all([api('/api/files'), api('/api/shares')]);
+  state.files = filesResult.files || [];
+  state.shares = sharesResult.shares || [];
+  updateStats(filesResult.limits, state.files);
+  renderFiles(); renderShares();
+  setConnection(true, 'Storage connected');
+}
+
+async function boot() {
+  try {
+    const session = await api('/api/session');
+    setConnection(true, 'Cloudflare connected');
+    if (!session.authenticated) { showView('login'); return; }
+    $('btn-logout').classList.remove('hidden');
+    if (session.needsSetup) { showView('setup'); return; }
+    showView('app');
+    await refreshData();
+  } catch (error) {
+    setConnection(false, 'Connection issue');
+    showView('login');
+    if (error.status !== 401) toast(error.message, 'error');
+  }
+}
+
+$('login-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    await api('/api/login', { method: 'POST', body: { password: $('login-password').value } });
+    $('login-password').value = '';
+    toast('Welcome back.', 'success');
+    await boot();
+  } catch (error) { toast(error.message, 'error'); }
+  finally { button.disabled = false; }
 });
 
-// JSON Validation
-const getValidJSON = (elementId) => {
-    const raw = document.getElementById(elementId).value.trim();
-    if (!raw) throw new Error("JSON editor cannot be empty.");
+$('btn-logout').addEventListener('click', async () => {
+  try { await api('/api/logout', { method: 'POST', body: {} }); } catch { /* Clear the local view even if the network is unavailable. */ }
+  state.files = []; state.shares = []; showView('login'); toast('Signed out.');
+});
+
+$('btn-create-index').addEventListener('click', async () => {
+  const button = $('btn-create-index'); button.disabled = true; button.textContent = 'Creating private catalogue…';
+  try {
+    const result = await api('/api/setup', { method: 'POST', body: {} });
+    $('index-id-output').value = result.indexId;
+    $('index-created').classList.remove('hidden');
+    button.textContent = 'Catalogue created';
+    toast('Private catalogue created. Add its ID to Cloudflare.', 'success');
+  } catch (error) { toast(error.message, 'error'); button.disabled = false; button.textContent = 'Create private catalogue'; }
+});
+$('btn-copy-index').addEventListener('click', async () => copyText($('index-id-output').value, 'Catalogue ID copied.'));
+
+async function copyText(text, message = 'Copied to clipboard.') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(message, 'success');
+  } catch {
+    const field = document.createElement('textarea'); field.value = text; document.body.append(field); field.select();
+    const copied = document.execCommand('copy'); field.remove();
+    toast(copied ? message : 'Copy failed. Select and copy the text manually.', copied ? 'success' : 'error');
+  }
+}
+
+function showModal(id) { $(id).classList.remove('hidden'); }
+function hideModal(id) { $(id).classList.add('hidden'); }
+document.querySelectorAll('[data-close-modal]').forEach(button => button.addEventListener('click', () => hideModal(button.dataset.closeModal)));
+document.querySelectorAll('.modal').forEach(modal => modal.addEventListener('click', event => { if (event.target === modal) modal.classList.add('hidden'); }));
+
+function downloadFile(file) {
+  const link = document.createElement('a');
+  link.href = `/api/files/${encodeURIComponent(file.id)}/content`;
+  link.download = file.name;
+  document.body.append(link); link.click(); link.remove();
+}
+
+function previewFile(file) {
+  $('file-modal-title').textContent = file.name;
+  $('file-modal-description').textContent = `${formatBytes(file.size)} · ${file.mimeType}`;
+  const preview = $('file-modal-preview'); preview.replaceChildren();
+  const source = `/api/files/${encodeURIComponent(file.id)}/content?inline=1`;
+  let element;
+  if (file.mimeType.startsWith('image/')) { element = document.createElement('img'); element.alt = file.name; }
+  else if (file.mimeType.startsWith('video/')) { element = document.createElement('video'); element.controls = true; }
+  else { element = document.createElement('audio'); element.controls = true; }
+  element.src = source; preview.append(element);
+  const actions = $('file-modal-actions'); actions.replaceChildren();
+  actions.append(makeButton('Download', 'Download file', () => downloadFile(file), 'button button-primary'));
+  actions.append(makeButton('Close', 'Close preview', () => hideModal('file-modal'), 'button button-secondary'));
+  showModal('file-modal');
+}
+
+function openShareModal(file) {
+  state.activeShareFile = file;
+  $('share-modal-title').textContent = `Share ${file.name}`;
+  $('share-result').classList.add('hidden');
+  $('share-url-output').value = '';
+  $('btn-generate-share').disabled = false;
+  $('btn-generate-share').textContent = 'Generate secure link';
+  showModal('share-modal');
+}
+
+$('btn-generate-share').addEventListener('click', async () => {
+  if (!state.activeShareFile) return;
+  const button = $('btn-generate-share'); button.disabled = true; button.textContent = 'Creating link…';
+  try {
+    const result = await api('/api/shares/create', { method: 'POST', body: { fileId: state.activeShareFile.id, expiry: $('share-expiry').value } });
+    $('share-url-output').value = result.url;
+    $('share-result').classList.remove('hidden');
+    button.textContent = 'Create another link';
+    await refreshData();
+    toast('Secure share link created. No password was added.', 'success');
+  } catch (error) { toast(error.message, 'error'); button.disabled = false; button.textContent = 'Generate secure link'; }
+});
+$('btn-copy-share').addEventListener('click', () => copyText($('share-url-output').value, 'Share link copied.'));
+
+async function revokeShare(share) {
+  const confirmed = window.confirm(`Revoke the share link for “${share.fileName}”? Anyone using it will lose access.`);
+  if (!confirmed) return;
+  try { await api('/api/shares/revoke', { method: 'POST', body: { id: share.id } }); await refreshData(); toast('Share link revoked.', 'success'); }
+  catch (error) { toast(error.message, 'error'); }
+}
+
+async function renameFile(file) {
+  const name = window.prompt('Enter a new filename:', file.name);
+  if (name === null || !name.trim() || name.trim() === file.name) return;
+  try { await api('/api/files/rename', { method: 'POST', body: { id: file.id, name: name.trim() } }); await refreshData(); toast('Filename updated.', 'success'); }
+  catch (error) { toast(error.message, 'error'); }
+}
+
+function askDeleteFile(file) {
+  $('confirm-title').textContent = 'Delete this file?';
+  $('confirm-description').textContent = `“${file.name}” and all of its stored chunks will be removed. Existing share links will stop working.`;
+  $('btn-confirm-action').textContent = 'Delete permanently';
+  state.confirmAction = async () => {
+    const button = $('btn-confirm-action'); button.disabled = true;
     try {
-        return JSON.parse(raw);
-    } catch (e) {
-        throw new Error("Invalid JSON format.");
-    }
-};
+      const result = await api('/api/files/delete', { method: 'POST', body: { id: file.id } });
+      hideModal('confirm-modal'); await refreshData();
+      toast(result.cleanupFailed ? `File removed from your library; ${result.cleanupFailed} storage record(s) need manual cleanup.` : 'File permanently deleted.', result.cleanupFailed ? 'error' : 'success');
+    } catch (error) { toast(error.message, 'error'); }
+    finally { button.disabled = false; }
+  };
+  showModal('confirm-modal');
+}
+$('btn-confirm-cancel').addEventListener('click', () => { hideModal('confirm-modal'); state.confirmAction = null; });
+$('btn-confirm-action').addEventListener('click', () => { if (state.confirmAction) state.confirmAction(); });
 
-// Log generic actions
-async function logAction(action, binId, payload) {
-    const logRef = push(ref(db, `my-bin/logs`));
-    await set(logRef, { action, binId, payload, timestamp: new Date().toISOString() });
+function blobBase64(blob) {
+  return blob.arrayBuffer().then(buffer => {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    return btoa(binary);
+  });
 }
 
-// === TAB NAVIGATION ===
-document.getElementById('tab-create').addEventListener('click', () => {
-    document.getElementById('tab-create').classList.add('active');
-    document.getElementById('tab-browse').classList.remove('active');
-    document.getElementById('section-create').classList.remove('hidden');
-    document.getElementById('section-browse').classList.add('hidden');
-});
+function setUploadProgress(fileName, percent, detail) {
+  $('upload-progress-wrap').classList.remove('hidden');
+  $('upload-progress-name').textContent = fileName;
+  $('upload-progress-percent').textContent = `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
+  $('upload-progress-bar').style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  $('upload-progress-detail').textContent = detail || '';
+}
 
-document.getElementById('tab-browse').addEventListener('click', () => {
-    document.getElementById('tab-browse').classList.add('active');
-    document.getElementById('tab-create').classList.remove('active');
-    document.getElementById('section-browse').classList.remove('hidden');
-    document.getElementById('section-create').classList.add('hidden');
-    
-    // Reset Manage View when entering Browse tab
-    document.getElementById('bin-list-view').classList.remove('hidden');
-    document.getElementById('bin-manage-view').classList.add('hidden');
-});
+async function uploadOne(file) {
+  const current = state.limits || {};
+  const maxFileBytes = Number(current.maxFileBytes) || 10 * 1024 * 1024;
+  const usedBytes = Number(current.usedBytes) || 0;
+  const maxTotalBytes = Number(current.maxTotalBytes) || 100 * 1024 * 1024;
+  if (file.size > maxFileBytes) throw new Error(`${file.name} exceeds the per-file limit of ${formatBytes(maxFileBytes)}.`);
+  if (usedBytes + file.size > maxTotalBytes) throw new Error(`Uploading ${file.name} would exceed your ${formatBytes(maxTotalBytes)} storage cap.`);
 
-document.getElementById('btn-back-to-list').addEventListener('click', () => {
-    document.getElementById('bin-manage-view').classList.add('hidden');
-    document.getElementById('bin-list-view').classList.remove('hidden');
-    currentActiveBinId = null;
-});
-
-// === REALTIME LIST SYNC ===
-onValue(ref(db, 'my-bin/registry'), (snapshot) => {
-    const listContainer = document.getElementById('bin-registry-list');
-    listContainer.innerHTML = '';
-    
-    if(!snapshot.exists()) {
-        listContainer.innerHTML = `<div style="text-align: center; color: #666; padding: 20px;">No public bins created yet. Be the first!</div>`;
+  const chunkBytes = Number(current.chunkBytes) || 54 * 1024;
+  const totalChunks = Math.ceil(file.size / chunkBytes);
+  const fileId = crypto.randomUUID();
+  const chunkIds = [];
+  try {
+    for (let index = 0; index < totalChunks; index++) {
+      const start = index * chunkBytes;
+      const chunk = file.slice(start, Math.min(file.size, start + chunkBytes));
+      const data = await blobBase64(chunk);
+      const result = await api('/api/upload/chunk', { method: 'POST', body: { fileId, index, data } });
+      chunkIds.push(result.binId);
+      const percent = totalChunks ? ((index + 1) / totalChunks) * 94 : 94;
+      setUploadProgress(file.name, percent, `Saving chunk ${index + 1} of ${totalChunks} · ${formatBytes(Math.min(file.size, start + chunk.size))} of ${formatBytes(file.size)}`);
+    }
+    setUploadProgress(file.name, 97, 'Writing file manifest and updating your catalogue…');
+    const result = await api('/api/upload/commit', { method: 'POST', body: {
+      fileId, name: file.name, mimeType: file.type || 'application/octet-stream', size: file.size, chunkIds
+    } });
+    state.limits = result.limits || state.limits;
+    setUploadProgress(file.name, 100, 'Upload complete.');
+  } catch (error) {
+    if (chunkIds.length) {
+      // A response can be lost after the server has committed the file. Check the catalogue
+      // before aborting so a successful commit is not accidentally turned into a broken file.
+      let alreadyCommitted = false;
+      try {
+        const current = await api('/api/files');
+        alreadyCommitted = (current.files || []).some(item => item.id === fileId);
+        if (alreadyCommitted) state.limits = current.limits || state.limits;
+      } catch { /* Continue with best-effort cleanup. */ }
+      if (!alreadyCommitted) {
+        try { await api('/api/upload/abort', { method: 'POST', body: { chunkIds } }); }
+        catch { /* Best effort cleanup if upload is interrupted. */ }
+      } else {
         return;
+      }
     }
-
-    const bins = snapshot.val();
-    Object.keys(bins).reverse().forEach(binId => {
-        const b = bins[binId];
-        
-        const item = document.createElement('div');
-        item.className = 'bin-item';
-        
-        // Format Date
-        const dateStr = new Date(b.createdAt).toLocaleDateString();
-
-        item.innerHTML = `
-            <div class="bin-item-info">
-                <strong>${b.name || "Untitled Bin"}</strong>
-                <span>${binId}</span>
-            </div>
-            <div class="bin-item-date">${dateStr}</div>
-        `;
-        
-        // Click to Open/Read
-        item.addEventListener('click', () => loadBinForManage(binId, b.name));
-        listContainer.appendChild(item);
-    });
-});
-
-// === PIN AUTHENTICATION SYSTEM ===
-let pinResolvePromise = null;
-
-function requestPinValidation() {
-    document.getElementById('pin-modal').classList.remove('hidden');
-    document.getElementById('auth-pin-input').value = '';
-    document.getElementById('auth-pin-input').focus();
-    return new Promise(resolve => { pinResolvePromise = resolve; });
+    throw error;
+  }
 }
 
-document.getElementById('btn-confirm-pin').addEventListener('click', () => {
-    const pin = document.getElementById('auth-pin-input').value.trim();
-    if(pin.length !== 4 || !/^\d{4}$/.test(pin)) {
-        showToast("Enter a valid 4-digit PIN", "error");
-        return;
+async function uploadFiles(fileList) {
+  if (state.busy) { toast('An upload is already running.', 'info'); return; }
+  const files = Array.from(fileList || []).filter(file => file instanceof File);
+  if (!files.length) return;
+  state.busy = true;
+  $('btn-select-files').disabled = true;
+  let successes = 0;
+  for (const file of files) {
+    try {
+      setUploadProgress(file.name, 0, `Preparing ${formatBytes(file.size)} file…`);
+      await uploadOne(file);
+      successes++;
+      await refreshData();
+    } catch (error) {
+      toast(`${file.name}: ${error.message}`, 'error');
     }
-    document.getElementById('pin-modal').classList.add('hidden');
-    if(pinResolvePromise) pinResolvePromise(pin);
-});
-
-document.getElementById('btn-cancel-pin').addEventListener('click', () => {
-    document.getElementById('pin-modal').classList.add('hidden');
-    if(pinResolvePromise) pinResolvePromise(null);
-});
-
-async function verifyPin(binId) {
-    const enteredPin = await requestPinValidation();
-    if (!enteredPin) throw new Error("Action cancelled by user.");
-
-    const registryRef = ref(db, `my-bin/registry/${binId}`);
-    const snapshot = await get(registryRef);
-    if (!snapshot.exists()) throw new Error("Security data missing for this Bin.");
-    
-    const dbData = snapshot.val();
-    if (dbData.pin !== enteredPin) throw new Error("Incorrect PIN. Access Denied.");
-    
-    return true; // Authorized
+  }
+  $('btn-select-files').disabled = false;
+  state.busy = false;
+  if (successes) toast(`${successes} file${successes === 1 ? '' : 's'} uploaded.`, 'success');
+  if (successes !== files.length) setUploadProgress('Upload finished with errors', 100, `${successes} of ${files.length} file(s) uploaded.`);
+  $('file-input').value = '';
+  await refreshData().catch(error => toast(error.message, 'error'));
 }
 
+$('btn-select-files').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', event => uploadFiles(event.target.files));
+$('dropzone').addEventListener('dragover', event => { event.preventDefault(); $('dropzone').classList.add('dragover'); });
+$('dropzone').addEventListener('dragleave', event => { if (!$('dropzone').contains(event.relatedTarget)) $('dropzone').classList.remove('dragover'); });
+$('dropzone').addEventListener('drop', event => { event.preventDefault(); $('dropzone').classList.remove('dragover'); uploadFiles(event.dataTransfer.files); });
+$('file-search').addEventListener('input', renderFiles);
 
-// === CORE OPERATIONS ===
+document.querySelectorAll('.nav-tab').forEach(tab => tab.addEventListener('click', () => {
+  document.querySelectorAll('.nav-tab').forEach(item => item.classList.toggle('active', item === tab));
+  const shares = tab.dataset.tab === 'shares';
+  $('files-section').classList.toggle('hidden', shares);
+  $('shares-section').classList.toggle('hidden', !shares);
+}));
 
-// 1. CREATE
-document.getElementById('btn-create').addEventListener('click', async () => {
-    try {
-        const data = getValidJSON('create-json-editor');
-        let binName = document.getElementById('create-bin-name').value.trim();
-        const pin = document.getElementById('create-bin-pin').value.trim();
-
-        if (!/^\d{4}$/.test(pin)) throw new Error("A 4-digit numeric PIN is strictly required.");
-        if (!binName) binName = "Untitled Bin";
-
-        showToast("Publishing Public Bin...", "info");
-
-        // Force ALL bins to be Public
-        const headers = getHeaders({
-            "X-Bin-Name": binName,
-            "X-Bin-Private": "false" 
-        });
-
-        const response = await fetch(API_BASE, { method: 'POST', headers, body: JSON.stringify(data) });
-        const resData = await response.json();
-        if (!response.ok) throw new Error(resData.message || "Failed to create bin");
-
-        const newBinId = resData.metadata.id;
-
-        // Register in Firebase Registry (for List & Auth)
-        await set(ref(db, `my-bin/registry/${newBinId}`), {
-            name: binName,
-            pin: pin,
-            createdAt: new Date().toISOString()
-        });
-
-        await logAction("CREATE", newBinId, { name: binName });
-
-        // Clean form
-        document.getElementById('create-bin-name').value = '';
-        document.getElementById('create-bin-pin').value = '';
-        document.getElementById('create-json-editor').value = '';
-
-        showToast("Public Bin Created! Switching to Browse...", "success");
-        setTimeout(() => document.getElementById('tab-browse').click(), 1500);
-
-    } catch (error) { showToast(error.message, "error"); }
+$('btn-import-bin').addEventListener('click', async () => {
+  const binId = window.prompt('Enter the ID of an existing JSONBin record you want to import:');
+  if (!binId) return;
+  if (!/^[A-Za-z0-9_-]{8,100}$/.test(binId.trim())) { toast('That does not look like a valid JSONBin ID.', 'error'); return; }
+  try {
+    toast('Reading the old JSONBin record…');
+    const result = await api(`/api/legacy/${encodeURIComponent(binId.trim())}`);
+    const name = window.prompt('Name this imported file:', `legacy-${binId.trim()}.json`);
+    if (name === null) return;
+    const content = JSON.stringify(result.data, null, 2);
+    const file = new File([content], name.trim() || `legacy-${binId.trim()}.json`, { type: 'application/json' });
+    await uploadFiles([file]);
+  } catch (error) { toast(`Import failed: ${error.message}`, 'error'); }
 });
 
-// 2. READ (Load into Manage View)
-async function loadBinForManage(binId, binName) {
-    try {
-        showToast("Loading Bin Data...", "info");
-        
-        // Transition Views
-        document.getElementById('bin-list-view').classList.add('hidden');
-        document.getElementById('bin-manage-view').classList.remove('hidden');
-        
-        // Fetch from API
-        const response = await fetch(`${API_BASE}/${binId}?meta=false`, { method: 'GET', headers: getHeaders() });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.message || "Failed to load");
-
-        // Populate UI
-        currentActiveBinId = binId;
-        document.getElementById('manage-bin-title').innerText = binName;
-        document.getElementById('manage-bin-id').innerText = `ID: ${binId}`;
-        document.getElementById('manage-bin-name').value = binName;
-        document.getElementById('manage-json-editor').value = JSON.stringify(data, null, 2);
-
-    } catch (error) { 
-        showToast(error.message, "error");
-        document.getElementById('btn-back-to-list').click();
-    }
-}
-
-// 3. UPDATE JSON
-document.getElementById('btn-update').addEventListener('click', async () => {
-    try {
-        if(!currentActiveBinId) return;
-        const data = getValidJSON('manage-json-editor');
-        
-        await verifyPin(currentActiveBinId);
-        showToast("Updating JSON API...", "info");
-
-        const response = await fetch(`${API_BASE}/${currentActiveBinId}`, {
-            method: 'PUT',
-            headers: getHeaders({ "X-Bin-Versioning": "false" }),
-            body: JSON.stringify(data)
-        });
-
-        if (!response.ok) throw new Error((await response.json()).message || "Failed to update bin");
-        await logAction("UPDATE", currentActiveBinId, { data });
-        showToast("Bin JSON Updated!", "success");
-    } catch (error) { showToast(error.message, "error"); }
-});
-
-// 4. RENAME BIN
-document.getElementById('btn-rename').addEventListener('click', async () => {
-    try {
-        if(!currentActiveBinId) return;
-        const newName = document.getElementById('manage-bin-name').value.trim();
-        if (!newName) throw new Error("Name cannot be empty");
-
-        await verifyPin(currentActiveBinId);
-        showToast("Renaming Bin API...", "info");
-
-        const response = await fetch(`${API_BASE}/${currentActiveBinId}/meta/name`, {
-            method: 'PUT',
-            headers: { "X-Master-Key": MASTER_KEY, "X-Bin-Name": newName }
-        });
-
-        if (!response.ok) throw new Error((await response.json()).message || "Failed to rename bin");
-
-        // Update Firebase Registry
-        await set(ref(db, `my-bin/registry/${currentActiveBinId}/name`), newName);
-        await logAction("RENAME", currentActiveBinId, { newName });
-        
-        document.getElementById('manage-bin-title').innerText = newName;
-        showToast("Bin Renamed Successfully!", "success");
-    } catch (error) { showToast(error.message, "error"); }
-});
-
-// 5. DELETE BIN
-document.getElementById('btn-delete').addEventListener('click', async () => {
-    try {
-        if(!currentActiveBinId) return;
-        
-        await verifyPin(currentActiveBinId);
-        showToast("Deleting from Network...", "info");
-
-        const response = await fetch(`${API_BASE}/${currentActiveBinId}`, {
-            method: 'DELETE',
-            headers: { "X-Master-Key": MASTER_KEY, "X-Access-Key": ACCESS_KEY }
-        });
-
-        if (!response.ok) throw new Error((await response.json()).message || "Failed to delete bin");
-
-        // Delete from Firebase Registry
-        await remove(ref(db, `my-bin/registry/${currentActiveBinId}`));
-        await logAction("DELETE", currentActiveBinId, null);
-
-        showToast("Bin Permanently Deleted!", "success");
-        setTimeout(() => document.getElementById('btn-back-to-list').click(), 1000);
-    } catch (error) { showToast(error.message, "error"); }
-});
+boot();
