@@ -76,8 +76,8 @@ function canPreview(file) {
 function updateStats(limits, files = state.files) {
   state.limits = limits || state.limits;
   const used = Number(state.limits?.usedBytes) || files.reduce((sum, file) => sum + Number(file.size || 0), 0);
-  const maximum = Number(state.limits?.maxTotalBytes) || 25 * 1024 * 1024;
-  const fileMaximum = Number(state.limits?.maxFileBytes) || 5 * 1024 * 1024;
+  const maximum = Number(state.limits?.maxTotalBytes) || 2048 * 1024 * 1024;
+  const fileMaximum = Number(state.limits?.maxFileBytes) || 500 * 1024 * 1024;
   $('storage-used-label').textContent = `${formatBytes(used)} used`;
   $('storage-limit-label').textContent = `of ${formatBytes(maximum)}`;
   $('stat-files').textContent = String(files.length);
@@ -337,15 +337,6 @@ function askDeleteFile(file) {
 $('btn-confirm-cancel').addEventListener('click', () => { hideModal('confirm-modal'); state.confirmAction = null; });
 $('btn-confirm-action').addEventListener('click', () => { if (state.confirmAction) state.confirmAction(); });
 
-function blobBase64(blob) {
-  return blob.arrayBuffer().then(buffer => {
-    const bytes = new Uint8Array(buffer);
-    let binary = '';
-    for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-    return btoa(binary);
-  });
-}
-
 function setUploadProgress(fileName, percent, detail) {
   $('upload-progress-wrap').classList.remove('hidden');
   $('upload-progress-name').textContent = fileName;
@@ -354,47 +345,68 @@ function setUploadProgress(fileName, percent, detail) {
   $('upload-progress-detail').textContent = detail || '';
 }
 
+async function uploadRawPart(fileId, index, blob) {
+  const response = await fetch('/api/upload/part', {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Upload-Id': fileId,
+      'X-Chunk-Index': String(index)
+    },
+    body: blob
+  });
+  let result = null;
+  try { result = await response.json(); } catch { /* Keep the status-based error below. */ }
+  if (!response.ok) {
+    const error = new Error(result?.error || `Upload part failed (${response.status}).`);
+    error.status = response.status;
+    error.code = result?.code;
+    throw error;
+  }
+  return result;
+}
+
 async function uploadOne(file) {
   const current = state.limits || {};
-  const maxFileBytes = Number(current.maxFileBytes) || 5 * 1024 * 1024;
+  const maxFileBytes = Number(current.maxFileBytes) || 500 * 1024 * 1024;
   const usedBytes = Number(current.usedBytes) || 0;
-  const maxTotalBytes = Number(current.maxTotalBytes) || 25 * 1024 * 1024;
-  if (file.size > maxFileBytes) throw new Error(`${file.name} exceeds the per-file limit of ${formatBytes(maxFileBytes)}.`);
-  if (usedBytes + file.size > maxTotalBytes) throw new Error(`Uploading ${file.name} would exceed your ${formatBytes(maxTotalBytes)} storage cap.`);
+  const maxTotalBytes = Number(current.maxTotalBytes) || 2048 * 1024 * 1024;
+  if (file.size > maxFileBytes) throw new Error(`${file.name} exceeds the ${formatBytes(maxFileBytes)} file limit.`);
+  if (usedBytes + file.size > maxTotalBytes) throw new Error(`Uploading ${file.name} would exceed your ${formatBytes(maxTotalBytes)} storage limit.`);
 
-  const chunkBytes = Number(current.chunkBytes) || 54 * 1024;
-  const totalChunks = Math.ceil(file.size / chunkBytes);
   const fileId = crypto.randomUUID();
-  const chunkIds = [];
+  let uploadStarted = false;
   try {
+    const started = await api('/api/upload/start', {
+      method: 'POST',
+      body: { fileId, name: file.name, mimeType: file.type || 'application/octet-stream', size: file.size }
+    });
+    uploadStarted = true;
+    const chunkBytes = Number(started.chunkBytes) || 32 * 1024 * 1024;
+    const totalChunks = Number(started.chunkCount) || Math.ceil(file.size / chunkBytes);
     for (let index = 0; index < totalChunks; index++) {
       const start = index * chunkBytes;
       const chunk = file.slice(start, Math.min(file.size, start + chunkBytes));
-      const data = await blobBase64(chunk);
-      const result = await api('/api/upload/chunk', { method: 'POST', body: { fileId, index, data } });
-      chunkIds.push(result.binId);
+      await uploadRawPart(fileId, index, chunk);
       const percent = totalChunks ? ((index + 1) / totalChunks) * 94 : 94;
-      setUploadProgress(file.name, percent, `Saving chunk ${index + 1} of ${totalChunks} · ${formatBytes(Math.min(file.size, start + chunk.size))} of ${formatBytes(file.size)}`);
+      setUploadProgress(file.name, percent, `Uploading part ${index + 1} of ${totalChunks} · ${formatBytes(Math.min(file.size, start + chunk.size))} of ${formatBytes(file.size)}`);
     }
-    setUploadProgress(file.name, 97, 'Writing file manifest and updating your catalogue…');
-    const result = await api('/api/upload/commit', { method: 'POST', body: {
-      fileId, name: file.name, mimeType: file.type || 'application/octet-stream', size: file.size, chunkIds
-    } });
+    setUploadProgress(file.name, 97, 'Saving file information…');
+    const result = await api('/api/upload/commit', { method: 'POST', body: { fileId } });
     state.limits = result.limits || state.limits;
     setUploadProgress(file.name, 100, 'Upload complete.');
   } catch (error) {
-    if (chunkIds.length) {
-      // A response can be lost after the server has committed the file. Check the catalogue
-      // before aborting so a successful commit is not accidentally turned into a broken file.
+    if (uploadStarted) {
       let alreadyCommitted = false;
       try {
-        const current = await api('/api/files');
-        alreadyCommitted = (current.files || []).some(item => item.id === fileId);
-        if (alreadyCommitted) state.limits = current.limits || state.limits;
+        const currentFiles = await api('/api/files');
+        alreadyCommitted = (currentFiles.files || []).some(item => item.id === fileId);
+        if (alreadyCommitted) state.limits = currentFiles.limits || state.limits;
       } catch { /* Continue with best-effort cleanup. */ }
       if (!alreadyCommitted) {
-        try { await api('/api/upload/abort', { method: 'POST', body: { chunkIds } }); }
-        catch { /* Best effort cleanup if upload is interrupted. */ }
+        try { await api('/api/upload/abort', { method: 'POST', body: { fileId } }); }
+        catch { /* Best-effort cleanup if upload is interrupted. */ }
       } else {
         return;
       }

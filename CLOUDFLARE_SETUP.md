@@ -1,83 +1,96 @@
-# My Bin — public multi-user storage service
+# My Bin
 
-This version lets anyone create their own private Bin account. Each user gets a unique My Bin ID and chooses their own password. Actual file contents remain private JSONBin records, divided into 54 KiB binary chunks and described by JSON manifests. Firebase and Firebase RTDB are not used.
+This version supports files up to 500 MiB. D1 stores account information, JSONBin stores each account's catalogue and file manifests, and Cloudflare R2 stores the actual file bytes as private 32 MiB binary parts. Firebase and RTDB are not used.
 
-## 1. Deploy the project files
+## What changed
 
-Replace the contents of your `my-bin` GitHub repository with all files in this folder, keeping the `functions/` folder at the repository root. In Cloudflare Pages, use a blank build command and `.` as the build output directory. The project must include `functions/api/[[path]].js`, `index.html`, `app.js`, `style.css`, `share.html`, `share.js`, and `_headers`.
+- Up to **500 MiB per file**.
+- Up to **2 GiB per account** by default.
+- **8 GiB shared service cap** by default, leaving room below R2's 10 GB-month free storage allowance.
+- Files are sent in 32 MiB parts, so no single browser-to-Worker upload request approaches Cloudflare's 100 MB Free/Pro request-body limit.
+- R2 stores the file bytes in binary. JSONBin stores the account catalogue and small file manifest. This avoids JSONBin's 100 KB record size limit and high request usage for large files.
+- Old files stored as JSONBin Base64 chunks remain readable and can still be deleted.
+- The page title is exactly `My Bin`; the existing `favicon.png` is used for the brand image.
 
-## 2. Create an empty D1 database — no SQL required
+## 1. Keep your existing settings
+
+Do not remove or rename the settings already added:
+
+**D1 binding**
+
+- Binding name: `DB`
+- Database: `my-bin-accounts`
+
+**Secrets**
+
+- `JSONBIN_MASTER_KEY`
+- `MY_BIN_SESSION_SECRET`
+- `MY_BIN_PASSWORD_PEPPER`
+
+The optional `JSONBIN_ACCESS_KEY` is not required unless your JSONBin account specifically needs it. Do not send any secret values to anyone.
+
+## 2. Create the R2 bucket
 
 1. Open the [Cloudflare Dashboard](https://dash.cloudflare.com/).
-2. Open **Workers & Pages** → **D1 SQL Database** (or **D1** from the left menu).
-3. Choose **Create database**.
-4. Name it exactly `my-bin-accounts` and create it.
-5. Do not open the SQL Console and do not paste or run any SQL. My Bin now creates its required account tables automatically on its first backend request using individual D1 prepared statements. No SQL console or manual migration is required.
+2. Open **R2 Object Storage** from the left menu. If Cloudflare asks you to enable R2 or set up billing, follow the dashboard prompt and review the billing details before continuing.
+3. Click **Create bucket**.
+4. Enter this exact bucket name: `my-bin-files`.
+5. Choose the **Standard** storage class and create it.
 
-## 3. Connect the database to your Pages project
+Use this bucket only for My Bin files.
+
+## 3. Connect the bucket to the Pages project
 
 1. Open **Workers & Pages** → **my-bin**.
 2. Open **Settings** → **Bindings**.
-3. Choose **Add** → **D1 database**.
-4. Set the Variable name / Binding name to exactly `DB`.
-5. Select the database `my-bin-accounts`.
-6. Save the binding and trigger a new deployment (open Deployments and choose Retry deployment, or push a small GitHub commit).
+3. Click **Add** and choose **R2 bucket**.
+4. Set the variable/binding name to exactly `FILES`.
+5. Select the bucket `my-bin-files`.
+6. Save the binding.
+7. Trigger a new Production deployment.
 
-The binding is not available to the Functions until a deployment includes it. This is the only database setup required; no SQL work is needed.
+Keep the existing `DB` D1 binding. You should now see both `DB` and `FILES` in the bindings list.
 
-## 4. Add secrets and variables
+## 4. Set the file limits
 
-Open **Workers & Pages** → **my-bin** → **Settings** → **Variables and Secrets**. Add them under the **Production** environment.
-
-### Secrets
-
-| Name | Type | Value |
-|---|---|---|
-| `JSONBIN_MASTER_KEY` | Secret | Your replacement JSONBin Master Key |
-| `MY_BIN_SESSION_SECRET` | Secret | A new random secret, at least 32 characters |
-| `MY_BIN_PASSWORD_PEPPER` | Secret | A different new random secret, at least 32 characters |
-| `JSONBIN_ACCESS_KEY` | Secret | Optional; only if your JSONBin setup requires it |
-
-Generate two independent values in Windows PowerShell:
-
-```powershell
-$bytes = New-Object byte[] 48
-[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-[Convert]::ToBase64String($bytes)
-```
-
-Run those three lines twice, separately. Use one output for `MY_BIN_SESSION_SECRET` and the other for `MY_BIN_PASSWORD_PEPPER`. Save both safely. Do not share them in chat. Do not change the password pepper after users have created accounts, or their passwords will no longer verify.
-
-Rotate the old JSONBin keys from the previous public `app.js`; do not reuse keys that were exposed in browser code.
-
-### Ordinary variables
+Open **Settings** → **Variables and Secrets** → **Production**. Add or update these as ordinary text variables (Encrypt OFF):
 
 | Name | Value |
-|---|---|
+|---|---:|
 | `MY_BIN_ALLOW_SIGNUPS` | `true` |
-| `MY_BIN_MAX_FILE_MB` | `5` |
-| `MY_BIN_MAX_TOTAL_MB` | `25` |
+| `MY_BIN_MAX_FILE_MB` | `500` |
+| `MY_BIN_MAX_TOTAL_MB` | `2048` |
 
-These limits are application caps, not extra JSONBin quota. Increasing them does not increase provider capacity.
+`MY_BIN_SERVICE_MAX_GB` is optional. It defaults to `8`, which is the total storage limit shared by all My Bin accounts. Do not raise this above 10 unless you have checked R2 billing and intentionally want storage beyond the current free allowance.
 
-## 5. First test
+If the three variables already exist, edit their values rather than creating duplicates.
 
-After saving the binding, secrets, and variables, deploy again. Visit the site and create one test Bin. The first API request automatically creates the D1 tables. Save the generated Bin ID and password. Then create a second test account and confirm its file list is separate.
+## 5. Deploy and test
 
-Test a small upload and download, then create a password-free share link and open it in a private/incognito browser window. Revoke the link afterwards.
+1. Push all files in this project to the root of the GitHub `my-bin` repository. Keep `functions/api/[[path]].js` at exactly that path.
+2. Wait for the new Cloudflare Pages Production deployment to succeed.
+3. Open `https://my-bin.pages.dev/` and sign in.
+4. Upload a small image first, then test a larger video.
+5. Confirm the file previews/downloads and that a password-free share link works.
 
-## Account and security model
+No SQL needs to be pasted into the D1 console. My Bin automatically creates the `accounts`, `auth_rate_limits`, `upload_sessions`, and `account_usage` tables on its first API request.
 
-- Users register with a password of 12–128 characters and receive a unique `MB-...` account ID.
-- Users sign in with their account ID and password. There is no email recovery; users must save both credentials.
-- Passwords are salted and PBKDF2-HMAC-SHA-256 hashed (600,000 iterations); plaintext passwords are not stored.
-- A signed 12-hour HttpOnly, Secure, SameSite=Strict session cookie protects private operations.
-- D1 contains account authentication metadata and request-throttling counters only. File bytes and manifests stay in private JSONBin records.
-- File shares use random password-free links. Anyone with a complete link can access that one file until the link expires or is revoked.
-- Files are not end-to-end encrypted in this version. Do not upload highly sensitive files without a separate client-side encryption layer.
+## Storage and limits
 
-## Large-file limits and JSONBin quotas
+Cloudflare R2's current Standard free tier includes 10 GB-month of storage, 1 million Class A operations, 10 million Class B operations, and free Internet egress. My Bin's default shared service cap is 8 GiB to leave a buffer below the free storage allowance. Cloudflare can charge for usage above the free tier; review R2 billing before increasing the cap.
 
-Defaults are 5 MiB per file and 25 MiB per account. Binary chunks are 54 KiB, producing roughly 72 KiB of Base64 before the JSON wrapper; a maximum-size file uses about 95 chunk records plus its manifest and catalogue update. Each chunk upload is an API create request, and each full download reads every chunk again.
+Cloudflare documents a 100 MB maximum incoming request body for Free and Pro zones. My Bin sends files as 32 MiB parts, so a 500 MiB file uses 16 upload requests rather than one 500 MiB request. R2 stores each part as raw binary. The JSONBin manifest records the part order and file metadata.
 
-JSONBin Free has documented limits on record size, number of records, and API requests. All My Bin users share the JSONBin account's quotas, so this is for small-scale testing/early use, not unlimited public storage. Check your current JSONBin plan and request balance before inviting many users. For genuinely large-scale storage, migrate file chunks to object storage such as Cloudflare R2 while keeping account authentication and JSON manifests.
+The app's 500 MiB per-file and 2 GiB per-account limits can be changed through the variables above, but the 8 GiB shared cap prevents all users together from exceeding the initial service budget. The storage quota is shared across all user accounts.
+
+## Existing files
+
+Files made with the earlier JSONBin-chunk version are still supported. New uploads use R2. Deleting an older file also removes its old JSONBin chunk records when those records are accessible.
+
+## Security
+
+- Each account has a separate private JSONBin catalogue.
+- The Worker checks account ownership before accessing R2 objects.
+- R2 objects are not public and are never exposed through a public bucket URL.
+- Share links are random bearer links without passwords. Anyone with the link can access that file until it expires or is revoked.
+- Files are not end-to-end encrypted. The service operator and storage provider can technically access stored bytes.

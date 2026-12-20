@@ -1,5 +1,5 @@
 const JSONBIN_BASE = 'https://api.jsonbin.io/v3';
-const CHUNK_BYTES = 54 * 1024; // 54 KiB binary -> ~72 KiB Base64 JSON field.
+const CHUNK_BYTES = 32 * 1024 * 1024; // 32 MiB binary parts stay below Cloudflare's 100 MB request-body limit.
 const MAX_INDEX_BYTES = 82 * 1024;
 const SESSION_COOKIE = 'mybin_session';
 const PBKDF2_ITERATIONS = 600000;
@@ -36,6 +36,29 @@ async function ensureDatabaseSchema(env) {
           bucket_key TEXT PRIMARY KEY,
           window_started INTEGER NOT NULL,
           request_count INTEGER NOT NULL
+        )
+      `).run();
+
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS upload_sessions (
+          upload_id TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size INTEGER NOT NULL,
+          chunk_count INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        )
+      `).run();
+
+      await env.DB.prepare(`
+        CREATE INDEX IF NOT EXISTS idx_upload_sessions_account ON upload_sessions(account_id)
+      `).run();
+
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS account_usage (
+          account_id TEXT PRIMARY KEY,
+          used_bytes INTEGER NOT NULL DEFAULT 0
         )
       `).run();
     })();
@@ -75,14 +98,36 @@ function numberSetting(value, fallback, min, max) {
   return Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : fallback;
 }
 
-function limits(env, usedBytes = 0) {
+function limits(env, usedBytes = 0, serviceUsedBytes = 0) {
   return {
     chunkBytes: CHUNK_BYTES,
-    // Public shared-service defaults: 5 MiB per file and 25 MiB per account.
-    maxFileBytes: numberSetting(env.MY_BIN_MAX_FILE_MB, 5, 1, 50) * 1024 * 1024,
-    maxTotalBytes: numberSetting(env.MY_BIN_MAX_TOTAL_MB, 25, 1, 512) * 1024 * 1024,
-    usedBytes
+    // R2 stores the file bytes. These defaults allow large video and image uploads.
+    maxFileBytes: numberSetting(env.MY_BIN_MAX_FILE_MB, 500, 1, 500) * 1024 * 1024,
+    maxTotalBytes: numberSetting(env.MY_BIN_MAX_TOTAL_MB, 2048, 1, 8192) * 1024 * 1024,
+    serviceMaxBytes: numberSetting(env.MY_BIN_SERVICE_MAX_GB, 8, 1, 1024) * 1024 * 1024 * 1024,
+    usedBytes,
+    serviceUsedBytes
   };
+}
+
+function assertFileStorage(env) {
+  if (!env.FILES || typeof env.FILES.put !== 'function' || typeof env.FILES.get !== 'function' || typeof env.FILES.head !== 'function' || typeof env.FILES.delete !== 'function') {
+    throw new HttpError(503, 'File storage is not connected. Add the R2 bucket binding named FILES in Cloudflare Pages.', 'r2_unavailable');
+  }
+}
+
+function objectKey(accountId, fileId, index) {
+  return `users/${accountId}/${fileId}/${String(index).padStart(6, '0')}`;
+}
+
+async function cleanupOneExpiredUpload(env) {
+  if (!env.FILES || typeof env.FILES.delete !== 'function') return;
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const expired = await env.DB.prepare('SELECT upload_id, account_id, chunk_count FROM upload_sessions WHERE created_at < ?1 ORDER BY created_at LIMIT 1').bind(cutoff).first();
+  if (!expired) return;
+  const keys = Array.from({ length: Number(expired.chunk_count) }, (_, index) => objectKey(expired.account_id, expired.upload_id, index));
+  if (keys.length) await env.FILES.delete(keys);
+  await env.DB.prepare('DELETE FROM upload_sessions WHERE upload_id = ?1').bind(expired.upload_id).run();
 }
 
 function bytesToBase64Url(bytes) {
@@ -301,16 +346,93 @@ function indexUsedBytes(index) {
   return index.files.reduce((sum, file) => sum + Math.max(0, Number(file.size) || 0), 0);
 }
 
-async function serveManifestContent(env, file, inline) {
+function parseSingleRange(header, size) {
+  if (!header) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match || (!match[1] && !match[2])) return { invalid: true };
+  let start;
+  let end;
+  if (!match[1]) {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { invalid: true };
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] ? Number(match[2]) : size - 1;
+  }
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) return { invalid: true };
+  return { start, end: Math.min(end, size - 1) };
+}
+
+async function serveManifestContent(env, file, inline, request) {
   const manifest = await readBin(env, file.manifestId);
-  if (!manifest || manifest.type !== 'my-bin-file' || manifest.fileId !== file.id || (file.ownerId && manifest.ownerId !== file.ownerId) || !Array.isArray(manifest.chunkIds)) {
+  if (!manifest || manifest.type !== 'my-bin-file' || manifest.fileId !== file.id || (file.ownerId && manifest.ownerId !== file.ownerId)) {
     throw new HttpError(502, 'The file manifest is missing or invalid.', 'manifest_missing');
   }
-  if (manifest.chunkIds.length !== Number(file.chunkCount)) throw new HttpError(502, 'The file manifest has an unexpected chunk count.', 'manifest_mismatch');
   const mime = safeMime(file.mimeType);
   const canInline = inline && safeInlineMime(mime);
   const contentType = canInline ? mime : (safeInlineMime(mime) ? mime : 'application/octet-stream');
   const disposition = canInline ? 'inline' : 'attachment';
+  const size = Number(file.size);
+
+  // New files are stored as binary R2 objects. Keep support for older JSONBin chunk files.
+  if (manifest.storage === 'r2' && Array.isArray(manifest.objectKeys)) {
+    assertFileStorage(env);
+    const chunkBytes = Number(manifest.chunkBytes) || CHUNK_BYTES;
+    const expectedCount = Math.ceil(size / chunkBytes);
+    if (manifest.objectKeys.length !== expectedCount) throw new HttpError(502, 'The file has an unexpected number of stored parts.', 'manifest_mismatch');
+    for (let i = 0; i < manifest.objectKeys.length; i++) {
+      if (manifest.objectKeys[i] !== objectKey(manifest.ownerId, manifest.fileId, i)) throw new HttpError(502, 'The file manifest contains an invalid storage path.', 'manifest_mismatch');
+    }
+
+    const range = parseSingleRange(request?.headers.get('Range') || '', size);
+    if (range?.invalid) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}`, 'Accept-Ranges': 'bytes' } });
+    const start = range ? range.start : 0;
+    const end = range ? range.end : Math.max(0, size - 1);
+    const firstPart = size === 0 ? 0 : Math.floor(start / chunkBytes);
+    const lastPart = size === 0 ? -1 : Math.floor(end / chunkBytes);
+    const stream = new ReadableStream({
+      async start(controller) {
+        try {
+          for (let index = firstPart; index <= lastPart; index++) {
+            const partStart = index * chunkBytes;
+            const localStart = Math.max(0, start - partStart);
+            const partLength = Math.min(chunkBytes - localStart, size - partStart - localStart, end - (partStart + localStart) + 1);
+            const key = manifest.objectKeys[index];
+            const object = await env.FILES.get(key, range ? { range: { offset: localStart, length: partLength } } : undefined);
+            if (!object || object.customMetadata?.ownerId !== manifest.ownerId || object.customMetadata?.fileId !== manifest.fileId || Number(object.customMetadata?.partIndex) !== index) {
+              throw new Error(`Stored part ${index + 1} is missing or invalid.`);
+            }
+            const reader = object.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              controller.enqueue(value);
+            }
+          }
+          controller.close();
+        } catch (error) {
+          controller.error(error);
+        }
+      }
+    });
+    const headers = {
+      'Content-Type': contentType,
+      'Content-Length': String(size === 0 ? 0 : end - start + 1),
+      'Content-Disposition': `${disposition}; ${filenameHeaders(safeName(file.name))}`,
+      'Cache-Control': 'private, no-store, max-age=0',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Accept-Ranges': 'bytes'
+    };
+    if (range) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    return new Response(stream, { status: range ? 206 : 200, headers });
+  }
+
+  if (!Array.isArray(manifest.chunkIds) || manifest.chunkIds.length !== Number(file.chunkCount)) {
+    throw new HttpError(502, 'The file manifest is missing or invalid.', 'manifest_missing');
+  }
   const stream = new ReadableStream({
     async start(controller) {
       let emitted = 0;
@@ -325,7 +447,7 @@ async function serveManifestContent(env, file, inline) {
           emitted += bytes.byteLength;
           controller.enqueue(bytes);
         }
-        if (emitted !== Number(file.size)) throw new Error('The reconstructed file size did not match its manifest.');
+        if (emitted !== size) throw new Error('The reconstructed file size did not match its manifest.');
         controller.close();
       } catch (error) {
         controller.error(error);
@@ -335,7 +457,7 @@ async function serveManifestContent(env, file, inline) {
   return new Response(stream, {
     headers: {
       'Content-Type': contentType,
-      'Content-Length': String(file.size),
+      'Content-Length': String(size),
       'Content-Disposition': `${disposition}; ${filenameHeaders(safeName(file.name))}`,
       'Cache-Control': 'private, no-store, max-age=0',
       'X-Content-Type-Options': 'nosniff',
@@ -375,7 +497,7 @@ async function handleApi(request, env) {
   }
 
   if (path === '/api/session' && method === 'GET') {
-    let needsSetup = !env.DB;
+    let needsSetup = !env.DB || !env.FILES;
     if (env.DB) {
       try { await env.DB.prepare('SELECT account_id FROM accounts LIMIT 1').first(); }
       catch { needsSetup = true; }
@@ -392,6 +514,7 @@ async function handleApi(request, env) {
 
   if (path === '/api/register' && method === 'POST') {
     assertAuthConfig(env);
+    assertFileStorage(env);
     if (String(env.MY_BIN_ALLOW_SIGNUPS || 'true').toLowerCase() === 'false') throw new HttpError(403, 'New Bin accounts are temporarily closed.', 'signups_closed');
     await enforceRateLimit(env, request, 'register-ip', '', 3, 3600);
     const body = await readRequestJson(request);
@@ -418,6 +541,7 @@ async function handleApi(request, env) {
     try {
       await env.DB.prepare('INSERT INTO accounts (account_id, password_salt, password_hash, index_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)')
         .bind(accountId, salt, passwordHash, indexId, now).run();
+      await env.DB.prepare('INSERT INTO account_usage (account_id, used_bytes) VALUES (?1, 0) ON CONFLICT(account_id) DO NOTHING').bind(accountId).run();
     } catch (error) {
       try { await deleteBin(env, indexId); } catch { /* Best-effort cleanup for a failed signup. */ }
       throw new HttpError(409, 'Account creation could not be completed. Please try again.', 'account_creation_failed');
@@ -454,8 +578,8 @@ async function handleApi(request, env) {
     const { file, share } = await shareContext(env, token);
     if (action === 'meta') return json({ name: file.name, mimeType: file.mimeType, size: file.size, createdAt: file.createdAt, expiresAt: share.expiresAt });
     if (action === 'content') {
-      await enforceRateLimit(env, request, 'public-share-download', file.ownerId || '', 40, 3600);
-      return serveManifestContent(env, file, url.searchParams.get('inline') === '1');
+      await enforceRateLimit(env, request, 'public-share-download', file.ownerId || '', 300, 3600);
+      return serveManifestContent(env, file, url.searchParams.get('inline') === '1', request);
     }
     throw new HttpError(404, 'Share endpoint not found.');
   }
@@ -464,7 +588,10 @@ async function handleApi(request, env) {
 
   if (path === '/api/files' && method === 'GET') {
     const index = await getIndex(env, session);
-    return json({ files: [...index.files].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), limits: limits(env, indexUsedBytes(index)) });
+    const usedBytes = indexUsedBytes(index);
+    await env.DB.prepare('INSERT INTO account_usage (account_id, used_bytes) VALUES (?1, ?2) ON CONFLICT(account_id) DO UPDATE SET used_bytes = excluded.used_bytes').bind(session.uid, usedBytes).run();
+    const serviceUsedRow = await env.DB.prepare('SELECT COALESCE(SUM(used_bytes), 0) AS total FROM account_usage').first();
+    return json({ files: [...index.files].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), limits: limits(env, usedBytes, Number(serviceUsedRow?.total || 0)) });
   }
 
   if (path === '/api/shares' && method === 'GET') {
@@ -476,41 +603,108 @@ async function handleApi(request, env) {
     return json({ shares: rows });
   }
 
-  if (path === '/api/upload/chunk' && method === 'POST') {
-    await enforceRateLimit(env, request, 'upload-chunk-ip', '', 500, 3600);
-    await enforceRateLimit(env, request, 'upload-chunk-account', session.uid, 600, 3600);
-    const body = await readRequestJson(request);
-    const fileId = String(body.fileId || '');
-    const index = Number(body.index);
-    const data = String(body.data || '');
-    if (!/^[a-f0-9-]{36}$/i.test(fileId) || !Number.isInteger(index) || index < 0) throw new HttpError(400, 'Invalid upload chunk metadata.');
-    if (!data || data.length > CHUNK_BYTES / 3 * 4 || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw new HttpError(413, 'The upload chunk is too large or is not valid Base64.');
-    const binId = await createBin(env, { type: 'my-bin-chunk', version: 1, ownerId: session.uid, fileId, index, data }, `My Bin Chunk ${session.uid.slice(-6)} ${fileId.slice(0, 8)} ${index + 1}`);
-    return json({ ok: true, binId });
-  }
-
-  if (path === '/api/upload/commit' && method === 'POST') {
+  if (path === '/api/upload/start' && method === 'POST') {
+    assertFileStorage(env);
+    await cleanupOneExpiredUpload(env);
+    await enforceRateLimit(env, request, 'upload-start-ip', '', 30, 3600);
+    await enforceRateLimit(env, request, 'upload-start-account', session.uid, 60, 3600);
     const body = await readRequestJson(request);
     const fileId = String(body.fileId || '');
     const name = safeName(body.name);
     const mimeType = safeMime(body.mimeType);
     const size = Number(body.size);
-    const chunkIds = Array.isArray(body.chunkIds) ? body.chunkIds : [];
-    if (!/^[a-f0-9-]{36}$/i.test(fileId) || !Number.isSafeInteger(size) || size < 0) throw new HttpError(400, 'Invalid upload metadata.');
+    if (!/^[a-f0-9-]{36}$/i.test(fileId) || !Number.isSafeInteger(size) || size < 0) throw new HttpError(400, 'Invalid upload details.');
     const configured = limits(env);
-    if (size > configured.maxFileBytes) throw new HttpError(413, `This file exceeds the ${Math.round(configured.maxFileBytes / 1048576)} MiB per-file limit.`, 'file_too_large');
-    const expectedChunks = Math.ceil(size / CHUNK_BYTES);
-    if (chunkIds.length !== expectedChunks || chunkIds.some(id => !/^[A-Za-z0-9_-]{8,100}$/.test(String(id)))) throw new HttpError(400, 'The uploaded chunk list is incomplete or invalid.');
+    if (size > configured.maxFileBytes) throw new HttpError(413, `This file exceeds the ${Math.round(configured.maxFileBytes / 1048576)} MiB file limit.`, 'file_too_large');
 
     const index = await getIndex(env, session);
     const usedBytes = indexUsedBytes(index);
-    if (usedBytes + size > configured.maxTotalBytes) throw new HttpError(413, `Your storage cap of ${Math.round(configured.maxTotalBytes / 1048576)} MiB would be exceeded.`, 'storage_full');
-    if (index.files.some(file => file.id === fileId)) throw new HttpError(409, 'This upload has already been committed.');
+    await env.DB.prepare('INSERT INTO account_usage (account_id, used_bytes) VALUES (?1, ?2) ON CONFLICT(account_id) DO UPDATE SET used_bytes = excluded.used_bytes').bind(session.uid, usedBytes).run();
+    const nowIso = new Date().toISOString();
+    const activeCutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const reservedAccount = await env.DB.prepare('SELECT COALESCE(SUM(size), 0) AS total FROM upload_sessions WHERE account_id = ?1 AND created_at >= ?2').bind(session.uid, activeCutoff).first();
+    if (usedBytes + Number(reservedAccount?.total || 0) + size > configured.maxTotalBytes) {
+      throw new HttpError(413, `This upload would exceed your ${Math.round(configured.maxTotalBytes / 1048576)} MiB storage limit.`, 'storage_full');
+    }
+    const serviceUsedRow = await env.DB.prepare('SELECT COALESCE(SUM(used_bytes), 0) AS total FROM account_usage').first();
+    const serviceReservedRow = await env.DB.prepare('SELECT COALESCE(SUM(size), 0) AS total FROM upload_sessions WHERE created_at >= ?1').bind(activeCutoff).first();
+    const serviceUsed = Number(serviceUsedRow?.total || 0);
+    const serviceReserved = Number(serviceReservedRow?.total || 0);
+    if (serviceUsed + serviceReserved + size > configured.serviceMaxBytes) {
+      throw new HttpError(507, 'My Bin has reached its current storage capacity. Please try again later.', 'service_storage_full');
+    }
 
-    const dataUrlPrefix = `data:${mimeType};base64,`;
-    const manifest = { type: 'my-bin-file', version: 1, ownerId: session.uid, fileId, name, mimeType, size, encoding: 'base64', dataUrlPrefix, chunkBytes: CHUNK_BYTES, chunkIds, createdAt: new Date().toISOString() };
-    const manifestId = await createBin(env, manifest, `My Bin Manifest ${name}`);
-    const file = { id: fileId, ownerId: session.uid, name, mimeType, size, createdAt: manifest.createdAt, manifestId, chunkCount: chunkIds.length, dataUrlPrefix };
+    const chunkCount = Math.ceil(size / CHUNK_BYTES);
+    try {
+      await env.DB.prepare('INSERT INTO upload_sessions (upload_id, account_id, name, mime_type, size, chunk_count, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)')
+        .bind(fileId, session.uid, name, mimeType, size, chunkCount, nowIso).run();
+    } catch {
+      throw new HttpError(409, 'This upload has already started. Please try again.', 'upload_exists');
+    }
+    return json({ ok: true, fileId, chunkBytes: CHUNK_BYTES, chunkCount, limits: limits(env, usedBytes, serviceUsed) });
+  }
+
+  if (path === '/api/upload/part' && method === 'PUT') {
+    assertFileStorage(env);
+    await enforceRateLimit(env, request, 'upload-part-ip', '', 250, 3600);
+    await enforceRateLimit(env, request, 'upload-part-account', session.uid, 500, 3600);
+    const fileId = request.headers.get('X-Upload-Id') || '';
+    const index = Number(request.headers.get('X-Chunk-Index'));
+    if (!/^[a-f0-9-]{36}$/i.test(fileId) || !Number.isInteger(index) || index < 0) throw new HttpError(400, 'Invalid upload part details.');
+    const upload = await env.DB.prepare('SELECT upload_id, account_id, size, chunk_count, created_at FROM upload_sessions WHERE upload_id = ?1 AND account_id = ?2').bind(fileId, session.uid).first();
+    if (!upload) throw new HttpError(404, 'This upload session was not found or has expired.', 'upload_not_found');
+    if (Date.parse(upload.created_at) < Date.now() - 24 * 60 * 60 * 1000) throw new HttpError(410, 'This upload session has expired. Start the upload again.', 'upload_expired');
+    if (index >= Number(upload.chunk_count)) throw new HttpError(400, 'Invalid upload part number.');
+    const expectedLength = Math.min(CHUNK_BYTES, Number(upload.size) - index * CHUNK_BYTES);
+    const contentLength = Number(request.headers.get('Content-Length'));
+    if (!request.body || !Number.isSafeInteger(contentLength) || contentLength !== expectedLength) {
+      throw new HttpError(400, 'The upload part size was not correct. Please retry this part.', 'invalid_part_size');
+    }
+    const key = objectKey(session.uid, fileId, index);
+    const result = await env.FILES.put(key, request.body, {
+      httpMetadata: { contentType: 'application/octet-stream', cacheControl: 'private, no-store' },
+      customMetadata: { ownerId: session.uid, fileId, partIndex: String(index) }
+    });
+    if (!result) throw new HttpError(502, 'Cloudflare could not save this upload part.', 'r2_write_failed');
+    return json({ ok: true, index, size: result.size });
+  }
+
+  if (path === '/api/upload/commit' && method === 'POST') {
+    assertFileStorage(env);
+    const body = await readRequestJson(request);
+    const fileId = String(body.fileId || '');
+    if (!/^[a-f0-9-]{36}$/i.test(fileId)) throw new HttpError(400, 'Invalid upload ID.');
+    const upload = await env.DB.prepare('SELECT * FROM upload_sessions WHERE upload_id = ?1 AND account_id = ?2').bind(fileId, session.uid).first();
+    if (!upload) throw new HttpError(404, 'This upload session was not found or has expired.', 'upload_not_found');
+    if (Date.parse(upload.created_at) < Date.now() - 24 * 60 * 60 * 1000) throw new HttpError(410, 'This upload session has expired. Start the upload again.', 'upload_expired');
+    const objectKeys = Array.from({ length: Number(upload.chunk_count) }, (_, index) => objectKey(session.uid, fileId, index));
+    const stored = await Promise.all(objectKeys.map(key => env.FILES.head(key)));
+    for (let index = 0; index < stored.length; index++) {
+      const part = stored[index];
+      const expectedLength = Math.min(CHUNK_BYTES, Number(upload.size) - index * CHUNK_BYTES);
+      if (!part || part.size !== expectedLength || part.customMetadata?.ownerId !== session.uid || part.customMetadata?.fileId !== fileId || Number(part.customMetadata?.partIndex) !== index) {
+        throw new HttpError(409, `Upload part ${index + 1} is missing. Please retry the upload.`, 'part_missing');
+      }
+    }
+
+    const index = await getIndex(env, session);
+    if (index.files.some(file => file.id === fileId)) throw new HttpError(409, 'This upload has already been saved.');
+    const usedBytes = indexUsedBytes(index);
+    const configured = limits(env);
+    if (usedBytes + Number(upload.size) > configured.maxTotalBytes) throw new HttpError(413, 'Your storage limit would be exceeded.', 'storage_full');
+    const dataUrlPrefix = `data:${upload.mime_type};base64,`;
+    const manifest = {
+      type: 'my-bin-file', version: 2, storage: 'r2', ownerId: session.uid, fileId,
+      name: upload.name, mimeType: upload.mime_type, size: Number(upload.size),
+      encoding: 'binary', dataUrlPrefix, chunkBytes: CHUNK_BYTES, objectKeys,
+      createdAt: new Date().toISOString()
+    };
+    const manifestId = await createBin(env, manifest, `My Bin ${upload.name}`);
+    const file = {
+      id: fileId, ownerId: session.uid, name: upload.name, mimeType: upload.mime_type,
+      size: Number(upload.size), createdAt: manifest.createdAt, manifestId,
+      chunkCount: objectKeys.length, dataUrlPrefix, storage: 'r2'
+    };
     index.files.unshift(file);
     try {
       await saveIndex(env, session, index);
@@ -518,19 +712,28 @@ async function handleApi(request, env) {
       try { await deleteBin(env, manifestId); } catch { /* Best-effort rollback. */ }
       throw error;
     }
-    return json({ ok: true, file, limits: limits(env, usedBytes + size) });
+    await env.DB.prepare('INSERT INTO account_usage (account_id, used_bytes) VALUES (?1, ?2) ON CONFLICT(account_id) DO UPDATE SET used_bytes = excluded.used_bytes').bind(session.uid, usedBytes + Number(upload.size)).run();
+    await env.DB.prepare('DELETE FROM upload_sessions WHERE upload_id = ?1 AND account_id = ?2').bind(fileId, session.uid).run();
+    const serviceUsedRow = await env.DB.prepare('SELECT COALESCE(SUM(used_bytes), 0) AS total FROM account_usage').first();
+    return json({ ok: true, file, limits: limits(env, usedBytes + Number(upload.size), Number(serviceUsedRow?.total || 0)) });
   }
 
   if (path === '/api/upload/abort' && method === 'POST') {
+    assertFileStorage(env);
     const body = await readRequestJson(request);
-    const ids = Array.isArray(body.chunkIds) ? body.chunkIds.filter(id => /^[A-Za-z0-9_-]{8,100}$/.test(String(id))).slice(0, 2000) : [];
-    const results = await Promise.allSettled(ids.map(async id => {
-      const record = await readBin(env, id);
-      if (record?.type !== 'my-bin-chunk' || record.ownerId !== session.uid) return false;
-      await deleteBin(env, id);
-      return true;
-    }));
-    return json({ ok: true, deleted: results.filter(result => result.status === 'fulfilled' && result.value === true).length, failed: results.filter(result => result.status === 'rejected').length });
+    const fileId = String(body.fileId || '');
+    if (!/^[a-f0-9-]{36}$/i.test(fileId)) throw new HttpError(400, 'Invalid upload ID.');
+    const upload = await env.DB.prepare('SELECT chunk_count FROM upload_sessions WHERE upload_id = ?1 AND account_id = ?2').bind(fileId, session.uid).first();
+    if (!upload) return json({ ok: true, deleted: 0 });
+    const keys = Array.from({ length: Number(upload.chunk_count) }, (_, index) => objectKey(session.uid, fileId, index));
+    let deleted = 0;
+    for (let i = 0; i < keys.length; i += 1000) {
+      const batch = keys.slice(i, i + 1000);
+      await env.FILES.delete(batch);
+      deleted += batch.length;
+    }
+    await env.DB.prepare('DELETE FROM upload_sessions WHERE upload_id = ?1 AND account_id = ?2').bind(fileId, session.uid).run();
+    return json({ ok: true, deleted });
   }
 
   if (path === '/api/files/rename' && method === 'POST') {
@@ -556,13 +759,20 @@ async function handleApi(request, env) {
     try { manifest = await readBin(env, file.manifestId); } catch { manifestReadFailed = true; }
     const ownsManifest = manifest?.type === 'my-bin-file' && manifest.ownerId === session.uid && manifest.fileId === file.id;
     const chunkIds = ownsManifest && Array.isArray(manifest.chunkIds) ? manifest.chunkIds : [];
+    const isR2File = file.storage === 'r2' || (ownsManifest && manifest.storage === 'r2');
+    const objectKeys = isR2File
+      ? Array.from({ length: Math.max(0, Math.min(20, Number(file.chunkCount) || 0)) }, (_, index) => objectKey(session.uid, file.id, index))
+      : [];
     const cleanup = await Promise.allSettled([
       ...chunkIds.map(async id => {
         const chunk = await readBin(env, id);
         if (chunk?.type === 'my-bin-chunk' && chunk.ownerId === session.uid && chunk.fileId === file.id) await deleteBin(env, id);
       }),
+      ...(objectKeys.length ? [env.FILES.delete(objectKeys)] : []),
       ...(ownsManifest ? [deleteBin(env, file.manifestId)] : [])
     ]);
+    const newUsedBytes = indexUsedBytes(index);
+    await env.DB.prepare('INSERT INTO account_usage (account_id, used_bytes) VALUES (?1, ?2) ON CONFLICT(account_id) DO UPDATE SET used_bytes = excluded.used_bytes').bind(session.uid, newUsedBytes).run();
     return json({ ok: true, cleanupFailed: cleanup.filter(result => result.status === 'rejected').length + (manifestReadFailed ? 1 : 0) });
   }
 
@@ -595,11 +805,11 @@ async function handleApi(request, env) {
 
   const contentMatch = path.match(/^\/api\/files\/([A-Za-z0-9-]{36})\/content$/);
   if (contentMatch && method === 'GET') {
-    await enforceRateLimit(env, request, 'private-download-account', session.uid, 40, 3600);
+    await enforceRateLimit(env, request, 'private-download-account', session.uid, 300, 3600);
     const index = await getIndex(env, session);
     const file = index.files.find(item => item.id === contentMatch[1]);
     if (!file) throw new HttpError(404, 'File not found.');
-    return serveManifestContent(env, file, url.searchParams.get('inline') === '1');
+    return serveManifestContent(env, file, url.searchParams.get('inline') === '1', request);
   }
 
   throw new HttpError(404, 'API route not found.', 'not_found');

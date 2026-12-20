@@ -21,7 +21,6 @@
 
     status.classList.add('hidden');
     content.classList.remove('hidden');
-    document.title = `${data.name} — My Bin`;
     document.getElementById('shared-file-name').textContent = data.name;
     document.getElementById('shared-file-meta').textContent = `${formatBytes(data.size)} · ${data.mimeType || 'File'}`;
     document.getElementById('share-file-icon').textContent = glyph(data.mimeType || '');
