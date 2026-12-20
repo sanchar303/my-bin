@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My Bin</title>
+    <link rel="icon" type="image/png" href="favicon.png">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div id="toast-container"></div>
+
+    <!-- PIN Authentication Modal -->
+    <div id="pin-modal" class="modal-overlay hidden">
+        <div class="glass-container modal-content">
+            <h2 class="shiny-text" style="font-size: 1.8rem; margin-bottom: 10px;">Security Check</h2>
+            <p style="margin-bottom: 20px; color: #444; font-weight: 500;">Enter the 4-digit PIN for this Bin</p>
+            <input type="text" id="auth-pin-input" class="glass-input text-center" maxlength="4" placeholder="----" autocomplete="off">
+            <div class="actions-panel" style="margin-top: 20px;">
+                <div class="glass-btn btn-secondary" id="btn-cancel-pin">Cancel</div>
+                <div class="glass-btn btn-primary" id="btn-confirm-pin">Confirm</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="glass-container main-wrapper">
+        <header class="header">
+            <h1 class="shiny-text">My Bin</h1>
+            <p>Public JSONBin Explorer & Real-Time Sync</p>
+        </header>
+
+        <!-- Tab Controls -->
+        <div class="tabs">
+            <div class="glass-btn tab-btn active" id="tab-create">Create New Bin</div>
+            <div class="glass-btn tab-btn" id="tab-browse">Browse Bins</div>
+        </div>
+
+        <!-- CREATE BIN SECTION -->
+        <div id="section-create" class="section active">
+            <div class="glass-panel">
+                <div class="input-group">
+                    <label for="create-bin-name">Bin Name</label>
+                    <input type="text" id="create-bin-name" class="glass-input" placeholder="e.g. My App Config">
+                </div>
+                <div class="input-group">
+                    <label for="create-bin-pin">4-Digit Security PIN (Required to edit/delete later)</label>
+                    <input type="text" id="create-bin-pin" class="glass-input" maxlength="4" placeholder="e.g. 1234">
+                </div>
+                <div class="input-group">
+                    <label for="create-json-editor">JSON Data</label>
+                    <textarea id="create-json-editor" class="glass-textarea" placeholder='{\n  "hello": "world"\n}' spellcheck="false"></textarea>
+                </div>
+                <div class="actions-panel" style="margin-top: 15px;">
+                    <div class="glass-btn btn-primary" id="btn-create">Publish Public Bin</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- BROWSE & MANAGE SECTION -->
+        <div id="section-browse" class="section hidden">
+            
+            <!-- List of Bins -->
+            <div id="bin-list-view" class="glass-panel">
+                <h3 style="margin-bottom: 15px; color:#333;">All Public Bins</h3>
+                <div id="bin-registry-list" class="bin-list">
+                    <!-- Realtime bins injected here -->
+                    <div style="text-align: center; color: #666;">Loading bins...</div>
+                </div>
+            </div>
+
+            <!-- Manage Specific Bin View -->
+            <div id="bin-manage-view" class="glass-panel hidden">
+                <div class="actions-panel" style="justify-content: flex-start; margin-bottom: 15px;">
+                    <div class="glass-btn btn-secondary" id="btn-back-to-list" style="padding: 8px 15px; font-size: 0.8rem;">← Back</div>
+                </div>
+                
+                <div class="manage-header">
+                    <h3 id="manage-bin-title" class="shiny-text" style="font-size: 1.5rem; text-align: left;">Bin Name</h3>
+                    <span id="manage-bin-id" style="color: #666; font-size: 0.85rem; font-family: monospace;">ID</span>
+                </div>
+
+                <div class="input-group" style="margin-top: 15px;">
+                    <label for="manage-bin-name">Update Name (Optional)</label>
+                    <input type="text" id="manage-bin-name" class="glass-input">
+                </div>
+
+                <div class="input-group">
+                    <label for="manage-json-editor">JSON Data</label>
+                    <textarea id="manage-json-editor" class="glass-textarea" spellcheck="false"></textarea>
+                </div>
+
+                <div class="actions-panel" style="margin-top: 15px;">
+                    <div class="glass-btn btn-warning" id="btn-update">Update JSON</div>
+                    <div class="glass-btn btn-info" id="btn-rename">Rename Bin</div>
+                    <div class="glass-btn btn-danger" id="btn-delete">Delete Bin</div>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    <!-- Load App Logic -->
+    <script type="module" src="app.js"></script>
+</body>
+</html>
