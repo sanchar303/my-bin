@@ -1,94 +1,57 @@
-# My Bin — start here
+# My Bin — registration diagnostic update
 
-This is the complete My Bin R2 project, with additional server-side diagnostics for account registration.
+This is the complete My Bin project. It keeps the existing Pages + D1 + R2 + JSONBin architecture and adds more precise registration diagnostics.
 
-**Important:** this update makes unexpected backend errors visible in Cloudflare logs. It does not yet prove or fix the underlying registration failure. After deploying it, reproduce the registration error once and inspect the new log entry.
+## What this update changes
 
-## Project files
+- A browser address-bar visit to `/api/register` is a GET request. The endpoint accepts POST only, so it now returns HTTP 405 with a clear message instead of falling through to an authenticated route and returning a misleading session-expired response.
+- Registration now records the failing stage in Cloudflare logs: configuration, rate limit, request body, account ID, password hashing, JSONBin catalogue creation, or D1 account insertion.
+- Unexpected registration failures return a safe stage code such as `register_jsonbin_catalogue` or `register_rate_limit`. Detailed error messages and stack traces stay in Cloudflare logs.
+- The project includes the D1 SQL migration file as well as automatic schema creation.
 
-Keep this structure at the root of the GitHub repository:
+This update is diagnostic; it identifies the exact operation that is failing. It does not claim the unknown upstream failure is already resolved.
 
-```text
-index.html
-app.js
-style.css
-favicon.png
-share.html
-share.js
-_headers
-CLOUDFLARE_SETUP.md
-functions/
-  api/
-    [[path]].js
-```
+## Before you replace the repository
 
-The `functions/api/[[path]].js` path is important. Do not rename it or move it into another folder.
+1. Download the ZIP and extract it on Windows.
+2. Make a backup of the current GitHub repository (download its current ZIP first).
+3. Keep your existing Cloudflare D1 binding, R2 binding, and secrets. Do not create new ones or share secret values.
 
-## 1. Make a backup
+## Replace the GitHub project with GitHub Desktop
 
-Before replacing files in GitHub, download a ZIP of the current repository or create a backup copy of the repository. Keep the backup until the new deployment works.
+1. Install and open GitHub Desktop: https://desktop.github.com/ .
+2. Sign in to the GitHub account that owns the `my-bin` repository.
+3. Choose **File → Clone repository**.
+4. Select the GitHub repository named `my-bin`. If it is not listed, use the URL tab and enter the repository URL from your browser.
+5. Choose a local folder, for example `Documents\GitHub\my-bin`, and click **Clone**.
+6. In File Explorer, open the extracted My Bin project folder and select all its contents (Ctrl+A), then copy (Ctrl+C).
+7. Open the local cloned `my-bin` repository folder. Paste the copied project contents into this folder. When Windows asks whether to replace existing files, choose **Replace the files in the destination**.
+8. If the repository contains an old root-level `_worker.js`, delete that file. This project uses the `functions/` directory for Pages Functions; leaving an old `_worker.js` can switch Pages into a different Worker mode.
+9. Verify that this exact path exists in the local repository: `functionspi\[[path]].js`.
+10. Return to GitHub Desktop. The changed files should appear in the **Changes** tab.
+11. Enter the summary `Add My Bin registration diagnostics` and click **Commit to main** (or the current production branch shown by GitHub Desktop).
+12. Click **Push origin** to send the changes to GitHub.
 
-## 2. Replace the project files
+Do not delete the hidden `.git` folder in the local repository. Do not upload the ZIP itself into GitHub.
 
-Extract the downloaded My Bin project ZIP on your computer. Upload/replace the files shown in the project structure above in the root of the existing GitHub repository. Preserve the folder structure, especially `functions/api/[[path]].js`.
+## Deploy and test
 
-If the repository has an old root-level `_worker.js`, remove that old file for this Pages Functions version. This project uses the `functions/` directory; it does not use the old single-file Worker setup.
+1. Open Cloudflare Dashboard → **Workers & Pages** → **my-bin** → **Deployments**.
+2. Wait for the deployment created by your GitHub push to finish successfully.
+3. Open `https://my-bin.pages.dev/` in a private/incognito browser window.
+4. Use the **Create a Bin** form to attempt registration. Use a password at least 12 characters long. Do not paste the password into chat.
+5. If the website shows a registration error, open Developer Tools → **Network** → select the `register` POST request → **Response**.
+6. Copy the response JSON, especially its `code` (for example `register_jsonbin_catalogue`).
+7. Also open Cloudflare's live Worker logs and find `[My Bin] Registration failed`. Send the `stage`, error `name`, and error `message` to support. Do not share secrets, passwords, cookies, or request headers.
 
-Commit the changes to the branch connected to your Cloudflare Pages Production deployment (usually `main`).
+## Expected behavior for the direct endpoint URL
 
-## 3. Wait for Cloudflare to deploy
+Opening `https://my-bin.pages.dev/api/register` in the address bar sends GET. The endpoint is intended for POST requests from the registration form, so a direct GET should now return HTTP 405 and `method_not_allowed`. This is expected and is not an account-session problem.
 
-1. Open Cloudflare Dashboard.
-2. Go to **Workers & Pages** → **my-bin**.
-3. Open **Deployments**.
-4. Confirm that the newest Production deployment is marked **Success**.
+## Keep these existing bindings and secrets
 
-Do not test the old deployment preview URL. Test the production site at `https://my-bin.pages.dev/` after the new deployment succeeds.
+- D1 binding: `DB` → `my-bin-accounts`
+- R2 binding: `FILES` → `my-bin-files`
+- Secrets: `JSONBIN_MASTER_KEY`, `MY_BIN_SESSION_SECRET`, `MY_BIN_PASSWORD_PEPPER`
 
-## 4. Keep the existing Cloudflare configuration
-
-Do not delete or regenerate existing secrets. The Production environment needs these secrets:
-
-- `JSONBIN_MASTER_KEY`
-- `MY_BIN_SESSION_SECRET`
-- `MY_BIN_PASSWORD_PEPPER`
-
-The Pages project needs these bindings:
-
-- D1 binding name `DB` → database `my-bin-accounts`
-- R2 binding name `FILES` → bucket `my-bin-files`
-
-The following are ordinary text variables (not secrets):
-
-- `MY_BIN_ALLOW_SIGNUPS` = `true`
-- `MY_BIN_MAX_FILE_MB` = `500`
-- `MY_BIN_MAX_TOTAL_MB` = `2048`
-
-`MY_BIN_SERVICE_MAX_GB` is optional; the backend defaults to `8` if it is not set. If these variables or bindings already exist, edit/check the existing entries rather than creating duplicates. Bindings and variables must be present in Production and the project must be redeployed after changing them.
-
-This project creates its D1 tables automatically on the first API request. Do not run an old SQL migration from a different My Bin version as part of this diagnostic update.
-
-## 5. Reproduce registration once
-
-1. Open `https://my-bin.pages.dev/` in a private/incognito browser window.
-2. Open Developer Tools → **Network**.
-3. Submit the registration form once with a password meeting the site's on-screen rules.
-4. In Network, select the `POST /api/register` request and note the response status/body.
-5. In Cloudflare, open **Workers & Pages** → **my-bin** → **Observability / Logs** (the menu wording can vary) and inspect the log for the same request time.
-
-For an unexpected error, this build writes a log entry beginning with:
-
-```text
-[My Bin] Unhandled API error
-```
-
-Send the log entry's error name, message and stack trace for diagnosis. Do not send any passwords, JSONBin keys, session secrets, pepper values, cookies, or authorization headers.
-
-## 6. What this version stores
-
-- D1 stores account IDs, password hashes/salts, upload sessions and usage counters.
-- JSONBin stores each user's private file catalogue and small manifests.
-- R2 stores the actual uploaded file bytes as private binary parts.
-- The website does not put secret keys in browser JavaScript.
-
-The default limits are 500 MiB per file, 2 GiB per account and 8 GiB shared across the My Bin service. These are application limits; review Cloudflare billing before increasing service storage.
+Do not change these settings just to troubleshoot. Do not expose their values.

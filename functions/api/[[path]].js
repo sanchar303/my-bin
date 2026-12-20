@@ -496,6 +496,16 @@ async function handleApi(request, env) {
     if (origin && origin !== url.origin) throw new HttpError(403, 'Cross-origin requests are not allowed.', 'origin_denied');
   }
 
+  // These public authentication endpoints must be reached with POST.
+  // Return a method error for address-bar GET requests instead of falling
+  // through to the authenticated API routes and reporting a misleading 401.
+  if (path === '/api/register' && method !== 'POST') {
+    throw new HttpError(405, 'The registration endpoint accepts POST requests only. Submit the registration form on the My Bin website.', 'method_not_allowed');
+  }
+  if (path === '/api/login' && method !== 'POST') {
+    throw new HttpError(405, 'The login endpoint accepts POST requests only.', 'method_not_allowed');
+  }
+
   if (path === '/api/session' && method === 'GET') {
     let needsSetup = !env.DB || !env.FILES;
     if (env.DB) {
@@ -513,40 +523,75 @@ async function handleApi(request, env) {
   }
 
   if (path === '/api/register' && method === 'POST') {
-    assertAuthConfig(env);
-    assertFileStorage(env);
-    if (String(env.MY_BIN_ALLOW_SIGNUPS || 'true').toLowerCase() === 'false') throw new HttpError(403, 'New Bin accounts are temporarily closed.', 'signups_closed');
-    await enforceRateLimit(env, request, 'register-ip', '', 3, 3600);
-    const body = await readRequestJson(request);
-    const password = String(body.password || '');
-    if (password.length < 12 || password.length > 128 || encoder.encode(password).length > 256) {
-      throw new HttpError(400, 'Choose a password between 12 and 128 characters.', 'weak_password');
-    }
-
-    let accountId = '';
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const candidate = generateAccountId();
-      if (!(await getAccountById(env, candidate))) { accountId = candidate; break; }
-    }
-    if (!accountId) throw new HttpError(503, 'Could not create a unique Bin ID. Please try again.', 'account_id_unavailable');
-
-    const salt = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
-    const passwordHash = await derivePasswordHash(password, salt, env.MY_BIN_PASSWORD_PEPPER);
-    const now = new Date().toISOString();
-    const indexId = await createBin(env, {
-      type: 'my-bin-index', version: 2, ownerId: accountId,
-      createdAt: now, updatedAt: now, files: [], shares: []
-    }, `My Bin Catalogue ${accountId}`);
-
+    let stage = 'configuration';
     try {
-      await env.DB.prepare('INSERT INTO accounts (account_id, password_salt, password_hash, index_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)')
-        .bind(accountId, salt, passwordHash, indexId, now).run();
-      await env.DB.prepare('INSERT INTO account_usage (account_id, used_bytes) VALUES (?1, 0) ON CONFLICT(account_id) DO NOTHING').bind(accountId).run();
+      assertAuthConfig(env);
+      assertFileStorage(env);
+      if (String(env.MY_BIN_ALLOW_SIGNUPS || 'true').toLowerCase() === 'false') {
+        throw new HttpError(403, 'New Bin accounts are temporarily closed.', 'signups_closed');
+      }
+
+      stage = 'rate_limit';
+      await enforceRateLimit(env, request, 'register-ip', '', 3, 3600);
+
+      stage = 'request_body';
+      const body = await readRequestJson(request);
+      const password = String(body.password || '');
+      if (password.length < 12 || password.length > 128 || encoder.encode(password).length > 256) {
+        throw new HttpError(400, 'Choose a password between 12 and 128 characters.', 'weak_password');
+      }
+
+      stage = 'account_id';
+      let accountId = '';
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const candidate = generateAccountId();
+        if (!(await getAccountById(env, candidate))) { accountId = candidate; break; }
+      }
+      if (!accountId) throw new HttpError(503, 'Could not create a unique Bin ID. Please try again.', 'account_id_unavailable');
+
+      stage = 'password_hash';
+      const salt = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+      const passwordHash = await derivePasswordHash(password, salt, env.MY_BIN_PASSWORD_PEPPER);
+      const now = new Date().toISOString();
+
+      stage = 'jsonbin_catalogue';
+      const indexId = await createBin(env, {
+        type: 'my-bin-index', version: 2, ownerId: accountId,
+        createdAt: now, updatedAt: now, files: [], shares: []
+      }, `My Bin Catalogue ${accountId}`);
+
+      stage = 'account_database_insert';
+      try {
+        await env.DB.prepare('INSERT INTO accounts (account_id, password_salt, password_hash, index_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)')
+          .bind(accountId, salt, passwordHash, indexId, now).run();
+        await env.DB.prepare('INSERT INTO account_usage (account_id, used_bytes) VALUES (?1, 0) ON CONFLICT(account_id) DO NOTHING').bind(accountId).run();
+      } catch (error) {
+        console.error('[My Bin] Account database insert failed after catalogue creation', {
+          name: error?.name || 'Error', message: error?.message || String(error), stack: error?.stack || null
+        });
+        try { await deleteBin(env, indexId); } catch (cleanupError) {
+          console.error('[My Bin] Could not clean up orphaned JSONBin catalogue', cleanupError?.message || String(cleanupError));
+        }
+        throw new HttpError(409, 'The private catalogue was created, but My Bin could not save the account in D1. Check the registration logs.', 'account_creation_failed');
+      }
+
+      console.info('[My Bin] Registration completed successfully.');
+      return json({ ok: true, accountId, message: 'Your Bin account is ready. Save your Bin ID and password separately.' }, 201);
     } catch (error) {
-      try { await deleteBin(env, indexId); } catch { /* Best-effort cleanup for a failed signup. */ }
-      throw new HttpError(409, 'Account creation could not be completed. Please try again.', 'account_creation_failed');
+      const details = {
+        stage,
+        name: error?.name || 'Error',
+        message: error?.message || String(error),
+        stack: error?.stack || null,
+        code: error instanceof HttpError ? error.code : 'internal_error'
+      };
+      console.error('[My Bin] Registration failed', details);
+
+      if (error instanceof HttpError) throw error;
+      // Show a safe stage identifier in the browser. Detailed provider/DB
+      // information stays in Cloudflare logs and is never sent to visitors.
+      throw new HttpError(500, `Registration failed during ${stage}. Please send the error code shown below to support.`, `register_${stage}`);
     }
-    return json({ ok: true, accountId, message: 'Your Bin account is ready. Save your Bin ID and password separately.' }, 201);
   }
 
   if (path === '/api/login' && method === 'POST') {
@@ -822,14 +867,18 @@ export async function onRequest(context) {
     await ensureDatabaseSchema(env);
     return await handleApi(request, env);
   } catch (error) {
-    // Log unexpected failures in Cloudflare without exposing internal details to visitors.
-    if (!(error instanceof HttpError)) {
+    // Registration failures are logged even when they are already represented
+    // by an HttpError (for example, an automatically wrapped D1 setup issue).
+    const requestPath = new URL(request.url).pathname;
+    if (requestPath === '/api/register' || !(error instanceof HttpError)) {
       const details = error instanceof Error
         ? { name: error.name, message: error.message, stack: error.stack }
         : { value: String(error) };
-      console.error('[My Bin] Unhandled API error', {
-        path: new URL(request.url).pathname,
+      console.error('[My Bin] API request failed', {
+        path: requestPath,
         method: request.method,
+        status: error instanceof HttpError ? error.status : 500,
+        code: error instanceof HttpError ? error.code : 'internal_error',
         details
       });
     }
