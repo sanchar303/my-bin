@@ -822,6 +822,17 @@ export async function onRequest(context) {
     await ensureDatabaseSchema(env);
     return await handleApi(request, env);
   } catch (error) {
+    // Log unexpected failures in Cloudflare without exposing internal details to visitors.
+    if (!(error instanceof HttpError)) {
+      const details = error instanceof Error
+        ? { name: error.name, message: error.message, stack: error.stack }
+        : { value: String(error) };
+      console.error('[My Bin] Unhandled API error', {
+        path: new URL(request.url).pathname,
+        method: request.method,
+        details
+      });
+    }
     const status = error instanceof HttpError ? error.status : 500;
     const message = error instanceof HttpError ? error.message : 'An unexpected server error occurred.';
     const code = error instanceof HttpError ? error.code : 'internal_error';
