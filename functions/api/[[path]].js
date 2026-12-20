@@ -4,6 +4,42 @@ const MAX_INDEX_BYTES = 82 * 1024;
 const SESSION_COOKIE = 'mybin_session';
 const PBKDF2_ITERATIONS = 600000;
 const encoder = new TextEncoder();
+const initializedDatabases = new WeakMap();
+
+// Create the small account/rate-limit schema automatically on first use.
+// This removes the need for users to open the D1 SQL console or run migrations.
+async function ensureDatabaseSchema(env) {
+  if (!env.DB || typeof env.DB.exec !== 'function') {
+    throw new HttpError(503, 'The My Bin D1 database is not connected correctly. Check the DB binding in Cloudflare Pages.', 'database_unavailable');
+  }
+
+  let setup = initializedDatabases.get(env.DB);
+  if (!setup) {
+    setup = env.DB.exec(`
+      CREATE TABLE IF NOT EXISTS accounts (
+        account_id TEXT PRIMARY KEY,
+        password_salt TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        index_id TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_accounts_created_at ON accounts(created_at);
+      CREATE TABLE IF NOT EXISTS auth_rate_limits (
+        bucket_key TEXT PRIMARY KEY,
+        window_started INTEGER NOT NULL,
+        request_count INTEGER NOT NULL
+      );
+    `);
+    initializedDatabases.set(env.DB, setup);
+  }
+
+  try {
+    await setup;
+  } catch (error) {
+    initializedDatabases.delete(env.DB);
+    throw new HttpError(503, 'My Bin could not prepare its account database. Check that the DB binding points to the correct D1 database, then try again.', 'database_setup_failed');
+  }
+}
 
 class HttpError extends Error {
   constructor(status, message, code = 'request_failed') {
@@ -562,6 +598,7 @@ export async function onRequest(context) {
   const { request, env } = context;
   if (!new URL(request.url).pathname.startsWith('/api/')) return context.next();
   try {
+    await ensureDatabaseSchema(env);
     return await handleApi(request, env);
   } catch (error) {
     const status = error instanceof HttpError ? error.status : 500;
