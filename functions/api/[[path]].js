@@ -2,7 +2,9 @@ const JSONBIN_BASE = 'https://api.jsonbin.io/v3';
 const CHUNK_BYTES = 32 * 1024 * 1024; // 32 MiB binary parts stay below Cloudflare's 100 MB request-body limit.
 const MAX_INDEX_BYTES = 82 * 1024;
 const SESSION_COOKIE = 'mybin_session';
-const PBKDF2_ITERATIONS = 600000;
+// Cloudflare Workers production currently rejects PBKDF2 derivations above 100,000 iterations.
+// Keep registration and login on the same supported count.
+const PBKDF2_ITERATIONS = 100_000;
 const encoder = new TextEncoder();
 const initializedDatabases = new WeakMap();
 

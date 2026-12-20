@@ -12,6 +12,10 @@ This version supports files up to 500 MiB. D1 stores account information, JSONBi
 - Old files stored as JSONBin Base64 chunks remain readable and can still be deleted.
 - The page title is exactly `My Bin`; the existing `favicon.png` is used for the brand image.
 
+## Password hashing compatibility
+
+The Pages Function uses PBKDF2-HMAC-SHA-256 with 100,000 iterations, the current Cloudflare Workers production ceiling. Registration and login use the same value. The former 600,000-iteration value caused Cloudflare production to reject password derivation before account creation.
+
 ## 1. Keep your existing settings
 
 Do not remove or rename the settings already added:
