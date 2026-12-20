@@ -40,7 +40,7 @@ function showView(view) {
   $('login-view').classList.toggle('hidden', view !== 'login');
   $('setup-view').classList.toggle('hidden', view !== 'setup');
   $('app-view').classList.toggle('hidden', view !== 'app');
-  $('btn-logout').classList.toggle('hidden', view === 'login');
+  $('btn-logout').classList.toggle('hidden', view !== 'app');
 }
 
 function formatBytes(value) {
@@ -76,8 +76,8 @@ function canPreview(file) {
 function updateStats(limits, files = state.files) {
   state.limits = limits || state.limits;
   const used = Number(state.limits?.usedBytes) || files.reduce((sum, file) => sum + Number(file.size || 0), 0);
-  const maximum = Number(state.limits?.maxTotalBytes) || 100 * 1024 * 1024;
-  const fileMaximum = Number(state.limits?.maxFileBytes) || 10 * 1024 * 1024;
+  const maximum = Number(state.limits?.maxTotalBytes) || 25 * 1024 * 1024;
+  const fileMaximum = Number(state.limits?.maxFileBytes) || 5 * 1024 * 1024;
   $('storage-used-label').textContent = `${formatBytes(used)} used`;
   $('storage-limit-label').textContent = `of ${formatBytes(maximum)}`;
   $('stat-files').textContent = String(files.length);
@@ -165,10 +165,10 @@ async function refreshData() {
 async function boot() {
   try {
     const session = await api('/api/session');
+    if (session.needsSetup) { setConnection(false, 'Setup incomplete'); showView('setup'); return; }
     setConnection(true, 'Cloudflare connected');
-    if (!session.authenticated) { showView('login'); return; }
-    $('btn-logout').classList.remove('hidden');
-    if (session.needsSetup) { showView('setup'); return; }
+    if (!session.authenticated) { showView('login'); setAuthMode('signin'); return; }
+    $('account-id-label').textContent = session.accountId || '';
     showView('app');
     await refreshData();
   } catch (error) {
@@ -178,35 +178,69 @@ async function boot() {
   }
 }
 
+function setAuthMode(mode) {
+  const signIn = mode === 'signin';
+  $('login-form').classList.toggle('hidden', !signIn);
+  $('register-form').classList.toggle('hidden', signIn);
+  $('account-created').classList.add('hidden');
+  $('tab-signin').classList.toggle('active', signIn);
+  $('tab-create').classList.toggle('active', !signIn);
+  $('tab-signin').setAttribute('aria-selected', String(signIn));
+  $('tab-create').setAttribute('aria-selected', String(!signIn));
+}
+
+$('tab-signin').addEventListener('click', () => setAuthMode('signin'));
+$('tab-create').addEventListener('click', () => setAuthMode('create'));
+
 $('login-form').addEventListener('submit', async event => {
   event.preventDefault();
   const button = event.currentTarget.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    await api('/api/login', { method: 'POST', body: { password: $('login-password').value } });
+    await api('/api/login', { method: 'POST', body: { accountId: $('login-account-id').value.trim().toUpperCase(), password: $('login-password').value } });
     $('login-password').value = '';
-    toast('Welcome back.', 'success');
+    toast('Your private Bin is open.', 'success');
     await boot();
   } catch (error) { toast(error.message, 'error'); }
   finally { button.disabled = false; }
 });
 
-$('btn-logout').addEventListener('click', async () => {
-  try { await api('/api/logout', { method: 'POST', body: {} }); } catch { /* Clear the local view even if the network is unavailable. */ }
-  state.files = []; state.shares = []; showView('login'); toast('Signed out.');
+$('register-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const password = $('register-password').value;
+  const confirmation = $('register-password-confirm').value;
+  if (password !== confirmation) { toast('The passwords do not match.', 'error'); return; }
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  button.disabled = true; button.textContent = 'Creating your Bin…';
+  try {
+    const result = await api('/api/register', { method: 'POST', body: { password } });
+    $('new-account-id').value = result.accountId;
+    $('register-password').value = '';
+    $('register-password-confirm').value = '';
+    $('login-form').classList.add('hidden');
+    $('register-form').classList.add('hidden');
+    $('account-created').classList.remove('hidden');
+    $('tab-signin').classList.remove('active');
+    $('tab-create').classList.add('active');
+    $('tab-signin').setAttribute('aria-selected', 'false');
+    $('tab-create').setAttribute('aria-selected', 'true');
+    toast('Your Bin account has been created.', 'success');
+  } catch (error) { toast(error.message, 'error'); }
+  finally { button.disabled = false; button.innerHTML = 'Create private Bin <span>→</span>'; }
 });
 
-$('btn-create-index').addEventListener('click', async () => {
-  const button = $('btn-create-index'); button.disabled = true; button.textContent = 'Creating private catalogue…';
-  try {
-    const result = await api('/api/setup', { method: 'POST', body: {} });
-    $('index-id-output').value = result.indexId;
-    $('index-created').classList.remove('hidden');
-    button.textContent = 'Catalogue created';
-    toast('Private catalogue created. Add its ID to Cloudflare.', 'success');
-  } catch (error) { toast(error.message, 'error'); button.disabled = false; button.textContent = 'Create private catalogue'; }
+$('btn-copy-new-account').addEventListener('click', () => copyText($('new-account-id').value, 'Bin ID copied.'));
+$('btn-continue-login').addEventListener('click', () => {
+  $('login-account-id').value = $('new-account-id').value;
+  $('login-password').focus();
+  setAuthMode('signin');
 });
-$('btn-copy-index').addEventListener('click', async () => copyText($('index-id-output').value, 'Catalogue ID copied.'));
+$('btn-copy-account').addEventListener('click', () => copyText($('account-id-label').textContent, 'Your Bin ID copied.'));
+
+$('btn-logout').addEventListener('click', async () => {
+  try { await api('/api/logout', { method: 'POST', body: {} }); } catch { /* Clear the local view even if the network is unavailable. */ }
+  state.files = []; state.shares = []; showView('login'); setAuthMode('signin'); toast('Signed out.');
+});
 
 async function copyText(text, message = 'Copied to clipboard.') {
   try {
@@ -322,9 +356,9 @@ function setUploadProgress(fileName, percent, detail) {
 
 async function uploadOne(file) {
   const current = state.limits || {};
-  const maxFileBytes = Number(current.maxFileBytes) || 10 * 1024 * 1024;
+  const maxFileBytes = Number(current.maxFileBytes) || 5 * 1024 * 1024;
   const usedBytes = Number(current.usedBytes) || 0;
-  const maxTotalBytes = Number(current.maxTotalBytes) || 100 * 1024 * 1024;
+  const maxTotalBytes = Number(current.maxTotalBytes) || 25 * 1024 * 1024;
   if (file.size > maxFileBytes) throw new Error(`${file.name} exceeds the per-file limit of ${formatBytes(maxFileBytes)}.`);
   if (usedBytes + file.size > maxTotalBytes) throw new Error(`Uploading ${file.name} would exceed your ${formatBytes(maxTotalBytes)} storage cap.`);
 
@@ -408,19 +442,6 @@ document.querySelectorAll('.nav-tab').forEach(tab => tab.addEventListener('click
   $('shares-section').classList.toggle('hidden', !shares);
 }));
 
-$('btn-import-bin').addEventListener('click', async () => {
-  const binId = window.prompt('Enter the ID of an existing JSONBin record you want to import:');
-  if (!binId) return;
-  if (!/^[A-Za-z0-9_-]{8,100}$/.test(binId.trim())) { toast('That does not look like a valid JSONBin ID.', 'error'); return; }
-  try {
-    toast('Reading the old JSONBin record…');
-    const result = await api(`/api/legacy/${encodeURIComponent(binId.trim())}`);
-    const name = window.prompt('Name this imported file:', `legacy-${binId.trim()}.json`);
-    if (name === null) return;
-    const content = JSON.stringify(result.data, null, 2);
-    const file = new File([content], name.trim() || `legacy-${binId.trim()}.json`, { type: 'application/json' });
-    await uploadFiles([file]);
-  } catch (error) { toast(`Import failed: ${error.message}`, 'error'); }
-});
+
 
 boot();

@@ -5,3 +5,23 @@
 @media(max-width:390px){.stats-grid{grid-template-columns:1fr}.stat-card{display:grid;grid-template-columns:1fr auto;align-items:center}.stat-card strong{grid-column:2;grid-row:1/3}.stat-card small{grid-column:1}.file-actions .icon-button:nth-child(2){display:none}}
 .share-shell{max-width:760px}.share-page-card{max-width:600px;margin:34px auto;padding:38px;text-align:center;min-height:310px}.share-page-card h1{font:800 clamp(23px,4vw,34px) Manrope,sans-serif;letter-spacing:-1px;overflow-wrap:anywhere;margin:16px 0 6px}.share-file-icon{width:66px;height:66px;border-radius:20px;margin:20px auto 12px;display:grid;place-items:center;background:rgba(67,191,210,.13);color:#75d9e8;font-size:30px}.shared-preview{margin:22px 0;display:grid;place-items:center;max-height:390px;overflow:hidden;border-radius:14px;background:rgba(0,0,0,.2)}.shared-preview img,.shared-preview video{max-width:100%;max-height:380px;object-fit:contain}.shared-preview audio{width:100%;padding:17px}.share-page-card .button{max-width:360px;text-decoration:none}.share-status{padding:48px 0}.loader{width:28px;height:28px;margin:0 auto 17px;border:3px solid rgba(255,255,255,.12);border-top-color:#68d4e4;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.share-status h1{font-size:24px}.share-status .muted{max-width:360px;margin:8px auto}.share-page-card .form-note{margin-top:14px}
 @media(max-width:600px){.share-page-card{padding:25px 18px;margin:18px auto}.share-shell .topbar{margin-bottom:20px}}
+
+/* Multi-user account access */
+.auth-tabs{display:grid;grid-template-columns:1fr 1fr;gap:5px;padding:4px;border:1px solid var(--line);border-radius:12px;background:rgba(4,12,25,.48);margin-bottom:22px}
+.auth-tab{border:0;border-radius:9px;padding:10px 12px;background:transparent;color:#8499b2;font:700 11px Manrope,sans-serif;cursor:pointer;transition:background .18s,color .18s,box-shadow .18s}
+.auth-tab.active{color:#e8faff;background:linear-gradient(120deg,rgba(41,139,180,.25),rgba(43,188,181,.16));box-shadow:inset 0 0 0 1px rgba(83,201,220,.22)}
+.auth-card form h2,.account-created h2{margin:0 0 7px;font:800 24px Manrope,sans-serif;letter-spacing:-.7px}
+.auth-card form label,.account-created label{display:block;margin:13px 0 7px;color:#aec2d7;font-size:11px;font-weight:700}
+.auth-card form .field,.account-created .field{width:100%;margin-bottom:5px}
+.auth-card form .button{margin-top:15px}
+.auth-explainer{margin-top:27px;padding:14px 16px;border:1px solid rgba(100,173,203,.16);border-radius:13px;background:rgba(20,51,70,.32);color:#8fa8c0;font-size:11px;line-height:1.75}
+.auth-explainer b{color:#cfe8f6}
+.account-created{padding-top:5px}
+.account-created-mark{width:40px;height:40px;display:grid;place-items:center;border-radius:13px;background:rgba(61,198,161,.14);color:#70dfbc;font-size:22px;margin-bottom:15px}
+.warning-note{color:#e7bd86}
+.account-created .button{margin-top:16px}
+.account-id-badge{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:13px;padding:8px 10px;width:max-content;max-width:100%;border:1px solid rgba(91,190,214,.2);background:rgba(28,71,89,.2);border-radius:10px}
+.account-id-badge span{font-size:8px;letter-spacing:1px;font-weight:800;color:#7595ad}
+.account-id-badge strong{font:700 10px ui-monospace,monospace;letter-spacing:.5px;color:#c4e6f2}
+.account-id-badge button{border:0;background:transparent;color:#71d3e4;font-size:10px;font-weight:700;cursor:pointer;padding:3px 5px}
+@media(max-width:760px){.auth-explainer{margin-top:19px}.account-id-badge{width:100%;justify-content:space-between}.auth-tabs{margin-bottom:19px}}

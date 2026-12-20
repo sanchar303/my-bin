@@ -10,7 +10,7 @@
     const message = document.createElement('p'); message.className = 'muted'; message.textContent = detail;
     status.append(heading, message);
   };
-  if (!/^[a-f0-9]{64}$/i.test(token)) {
+  if (!/^MB-[A-F0-9]{20}\.[a-f0-9]{64}$/i.test(token)) {
     fail('This link is not valid', 'Check that you copied the complete sharing link.');
     return;
   }

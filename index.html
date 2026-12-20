@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0b1020">
   <meta name="description" content="Private personal file storage powered by JSONBin and Cloudflare.">
-  <title>My Bin — Personal Storage</title>
+  <title>My Bin — Private Cloud Storage</title>
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -16,7 +16,7 @@
     <header class="topbar">
       <a class="brand" href="/" aria-label="My Bin home">
         <span class="brand-mark">B</span>
-        <span><strong>my bin</strong><small>PERSONAL STORAGE</small></span>
+        <span><strong>my bin</strong><small>PRIVATE CLOUD STORAGE</small></span>
       </a>
       <div class="topbar-right">
         <span id="connection-indicator" class="connection"><i></i><span>Checking connection</span></span>
@@ -27,42 +27,61 @@
     <section id="login-view" class="auth-layout hidden">
       <div class="auth-copy">
         <span class="eyebrow">YOUR PRIVATE SPACE</span>
-        <h1>Everything you keep.<br><span>In one place.</span></h1>
-        <p>Store files as chunked Data URLs in private JSONBin records. Your API credentials stay on the Cloudflare side.</p>
-        <div class="feature-pills"><span>Private by default</span><span>Chunked uploads</span><span>Share links, no passwords</span></div>
+        <h1>Your files.<br><span>Your own Bin.</span></h1>
+        <p>Create a private storage space with your own Bin ID and password. Your files are separated from every other account. The site operator and storage provider can technically access stored file data; files are not end-to-end encrypted.</p>
+        <div class="feature-pills"><span>Private by default</span><span>Chunked file storage</span><span>Password-free share links</span></div>
+        <div class="auth-explainer"><b>No email required.</b><br>Your Bin ID is your account name. Keep it and your password safe: there is no email-based password recovery.</div>
       </div>
-      <form id="login-form" class="panel auth-card">
-        <div class="panel-kicker">ADMIN ACCESS</div>
-        <h2>Welcome back</h2>
-        <p class="muted">Sign in to open your storage.</p>
-        <label for="login-password">Administrator password</label>
-        <input id="login-password" class="field" type="password" autocomplete="current-password" placeholder="Enter your password" required>
-        <button class="button button-primary button-wide" type="submit">Unlock My Bin <span>→</span></button>
-        <p class="form-note">Your session is held in a secure, HttpOnly cookie.</p>
-      </form>
+      <div class="panel auth-card">
+        <div class="auth-tabs" role="tablist" aria-label="Account access">
+          <button id="tab-signin" class="auth-tab active" type="button" role="tab" aria-selected="true">Sign in</button>
+          <button id="tab-create" class="auth-tab" type="button" role="tab" aria-selected="false">Create a Bin</button>
+        </div>
+        <form id="login-form">
+          <div class="panel-kicker">YOUR PRIVATE STORAGE</div>
+          <h2>Welcome back</h2>
+          <p class="muted">Enter your Bin ID and password.</p>
+          <label for="login-account-id">Bin ID</label>
+          <input id="login-account-id" class="field" type="text" autocomplete="username" autocapitalize="characters" spellcheck="false" placeholder="MB-0123456789ABCDEF0123" maxlength="23" required>
+          <label for="login-password">Password</label>
+          <input id="login-password" class="field" type="password" autocomplete="current-password" placeholder="Your private password" required>
+          <button class="button button-primary button-wide" type="submit">Open my Bin <span>→</span></button>
+          <p class="form-note">Your session uses a secure, HttpOnly cookie.</p>
+        </form>
+        <form id="register-form" class="hidden">
+          <div class="panel-kicker">START YOUR OWN STORAGE</div>
+          <h2>Create your Bin</h2>
+          <p class="muted">Choose a strong password. We'll generate your unique Bin ID.</p>
+          <label for="register-password">Create password</label>
+          <input id="register-password" class="field" type="password" autocomplete="new-password" minlength="12" maxlength="128" placeholder="At least 12 characters" required>
+          <label for="register-password-confirm">Confirm password</label>
+          <input id="register-password-confirm" class="field" type="password" autocomplete="new-password" minlength="12" maxlength="128" placeholder="Enter it again" required>
+          <button class="button button-primary button-wide" type="submit">Create private Bin <span>→</span></button>
+          <p class="form-note">Your password is securely hashed before storage. My Bin does not ask for your email address.</p>
+        </form>
+        <div id="account-created" class="account-created hidden">
+          <div class="account-created-mark">✓</div>
+          <div class="panel-kicker">YOUR BIN IS READY</div>
+          <h2>Save your Bin ID</h2>
+          <p class="muted">This ID is your account name. You need it together with your password every time you sign in.</p>
+          <label for="new-account-id">Your unique Bin ID</label>
+          <div class="copy-line"><input id="new-account-id" class="field" readonly><button id="btn-copy-new-account" class="button button-secondary" type="button">Copy</button></div>
+          <p class="form-note warning-note">Keep your Bin ID and password somewhere safe. There is no email-based account recovery.</p>
+          <button id="btn-continue-login" class="button button-primary button-wide" type="button">Continue to sign in <span>→</span></button>
+        </div>
+      </div>
     </section>
 
     <section id="setup-view" class="panel setup-panel hidden">
       <div class="setup-icon">⌁</div>
-      <span class="eyebrow">ONE-TIME INITIALIZATION</span>
-      <h1>Prepare your storage</h1>
-      <p class="muted">My Bin needs one private JSONBin record to act as its file catalogue. This replaces the old Firebase registry.</p>
-      <div class="setup-steps">
-        <div><b>1</b><span>Create the private catalogue record in your JSONBin account.</span></div>
-        <div><b>2</b><span>Copy its ID into the Cloudflare variable <code>MY_BIN_INDEX_ID</code>.</span></div>
-        <div><b>3</b><span>Redeploy, then sign in again. Your storage is ready.</span></div>
-      </div>
-      <button id="btn-create-index" class="button button-primary" type="button">Create private catalogue</button>
-      <div id="index-created" class="index-created hidden">
-        <label for="index-id-output">Your new catalogue ID</label>
-        <div class="copy-line"><input id="index-id-output" class="field" readonly><button id="btn-copy-index" class="button button-secondary" type="button">Copy ID</button></div>
-        <p>Now add this ID as <code>MY_BIN_INDEX_ID</code> under Cloudflare → Workers & Pages → my-bin → Settings → Variables and Secrets. Save and redeploy.</p>
-      </div>
+      <span class="eyebrow">SERVICE SETUP</span>
+      <h1>My Bin is getting ready</h1>
+      <p class="muted">The account database has not been connected to this Cloudflare Pages project yet. Please try again after the site owner finishes setup.</p>
     </section>
 
     <section id="app-view" class="hidden">
       <section class="welcome-row">
-        <div><span class="eyebrow">YOUR CLOUD LIBRARY</span><h1>My files<span class="title-period">.</span></h1><p class="muted">Private storage. Share only when you choose.</p></div>
+        <div><span class="eyebrow">YOUR CLOUD LIBRARY</span><h1>My files<span class="title-period">.</span></h1><p class="muted">Private storage. Share only when you choose.</p><div class="account-id-badge"><span>YOUR BIN ID</span><strong id="account-id-label"></strong><button id="btn-copy-account" type="button">Copy</button></div></div>
         <div class="storage-chip"><span class="storage-chip-icon">▤</span><span><b id="storage-used-label">0 B used</b><small id="storage-limit-label">of 100 MiB</small></span></div>
       </section>
 
@@ -76,7 +95,7 @@
         <div class="upload-copy"><div class="upload-symbol">↑</div><div><h2>Drop files here</h2><p class="muted">or choose files from your device</p></div></div>
         <input id="file-input" type="file" multiple hidden>
         <button id="btn-select-files" class="button button-primary" type="button">Choose files</button>
-        <div class="upload-footnote">Each file is divided into 54 KiB binary chunks before being stored as JSON.</div>
+        <div class="upload-footnote">Files are split into 54 KiB binary chunks and saved as private JSONBin records. Current shared-service defaults: 5 MiB per file and 25 MiB per Bin.</div>
         <div id="upload-progress-wrap" class="upload-progress-wrap hidden">
           <div class="progress-heading"><span id="upload-progress-name">Preparing upload</span><b id="upload-progress-percent">0%</b></div>
           <div class="progress-track"><span id="upload-progress-bar"></span></div>
@@ -92,7 +111,7 @@
       <section id="files-section" class="content-section">
         <div class="toolbar">
           <div><h2>Library</h2><p class="muted">Browse and manage your stored files.</p></div>
-          <div class="toolbar-actions"><input id="file-search" class="field search-field" type="search" placeholder="Search files…"><button id="btn-import-bin" class="button button-secondary" type="button">Import old Bin</button></div>
+          <div class="toolbar-actions"><input id="file-search" class="field search-field" type="search" placeholder="Search files…"></div>
         </div>
         <div id="files-grid" class="files-grid"><div class="empty-state"><span>▤</span><b>Your library is empty</b><p>Upload your first file to get started.</p></div></div>
       </section>
@@ -102,7 +121,7 @@
         <div id="shares-list" class="shares-list"><div class="empty-state"><span>↗</span><b>No active share links</b><p>Create a link from any file in your library.</p></div></div>
       </section>
 
-      <footer class="app-footer"><span>MY BIN / PRIVATE STORAGE</span><span>Cloudflare Pages + JSONBin API</span></footer>
+      <footer class="app-footer"><span>MY BIN / PRIVATE STORAGE</span><span>Cloudflare Pages + D1 Accounts + JSONBin Files</span></footer>
     </section>
   </main>
 
